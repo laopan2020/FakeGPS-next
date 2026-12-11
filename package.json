@@ -1,12 +1,20 @@
 {
   "name": "fakegps-next",
-  "version": "2.5.2",
-  "description": "FakeGPS-next: Android System-Level Deep Hook Virtual Location & Route Simulation",
+  "version": "2.5.2-lspatch.8",
+  "description": "FakeGPS-next: Android System-Level Deep Hook Virtual Location & Route Simulation (LSPatch fork)",
   "private": true,
-  "homepage": "https://github.com/Elysia-SHY/FakeGPS-next",
-  "author": "Elysia-SHY (https://github.com/Elysia-SHY)",
+  "homepage": "https://github.com/laopan2020/FakeGPS-next",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/laopan2020/FakeGPS-next.git"
+  },
+  "bugs": {
+    "url": "https://github.com/laopan2020/FakeGPS-next/issues"
+  },
+  "author": "laopan2020 (https://github.com/laopan2020/FakeGPS-next) <1498740182@qq.com>",
   "contributors": [
-    "Elysia-SHY, 项目发起者与主开发者",
+    "laopan2020, Fork 维护者：LSPatch 免 Root 注入通道、实时坐标同步与分流优先级",
+    "Elysia-SHY, 上游项目发起者与主开发者",
     "ChatGPT (OpenAI), AI 辅助构建：架构设计、业务实现、问题定位",
     "Claude (Anthropic), AI 辅助构建：Kotlin/Compose 实现、代码审查与重构",
     "Gemini (Google DeepMind), AI 辅助构建：系统层 Hook 方案与兼容性适配",

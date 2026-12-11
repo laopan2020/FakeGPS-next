@@ -84,6 +84,34 @@ class HookChannelStatusTest {
     }
 
     @Test
+    fun `lspatch with a publishing app is reported as the effective channel`() {
+        // LSPatch 没有全局框架可探测：isLsposedAlive 必然为 false，
+        // 判据只能是「用户选了它 + 应用侧确实在发布配置」。
+        val s = HookChannelStatus.resolve(
+            preference = HookChannel.LSPATCH,
+            isLsposedAlive = false,
+            hookConfigActive = true,
+            isMockActive = true
+        )
+        assertEquals(ActiveChannel.LSPATCH, s.active)
+        assertFalse("LSPatch 正常工作时不该报警", s.warn)
+        assertEquals("LSPatch", s.shortLabel)
+        assertTrue(s.detail.contains("实时"))
+    }
+
+    @Test
+    fun `lspatch without published config is a warning`() {
+        val s = HookChannelStatus.resolve(
+            preference = HookChannel.LSPATCH,
+            isLsposedAlive = false,
+            hookConfigActive = false,
+            isMockActive = true
+        )
+        assertEquals(ActiveChannel.NONE, s.active)
+        assertTrue("选了 LSPatch 但没发布配置，必须报警", s.warn)
+    }
+
+    @Test
     fun `nothing running reports none without crying wolf`() {
         for (pref in HookChannel.values()) {
             val s = resolve(pref, lsposedAlive = false, mockActive = false)
@@ -93,7 +121,7 @@ class HookChannelStatusTest {
     }
 
     @Test
-    fun `only explicit lsposed choice warns among all combinations`() {
+    fun `warnings are limited to the two explicit framework choices`() {
         val combos = mutableListOf<Triple<HookChannel, Boolean, Boolean>>()
         for (pref in HookChannel.values()) {
             for (alive in listOf(true, false)) {
@@ -103,8 +131,15 @@ class HookChannelStatusTest {
             }
         }
         for ((pref, alive, active) in combos) {
-            val s = resolve(pref, alive, active)
-            val expectedWarn = active && pref == HookChannel.LSPOSED && !alive
+            // 应用侧只要在模拟就发布配置；“没发布”的异常组合在下面的专项测试里覆盖。
+            val configActive = active
+            val s = HookChannelStatus.resolve(pref, alive, configActive, active)
+            val expectedWarn = when {
+                !active -> false
+                pref == HookChannel.LSPOSED -> !alive
+                pref == HookChannel.LSPATCH -> !configActive
+                else -> false
+            }
             assertEquals(
                 "warn 预期不一致：pref=$pref alive=$alive active=$active",
                 expectedWarn, s.warn

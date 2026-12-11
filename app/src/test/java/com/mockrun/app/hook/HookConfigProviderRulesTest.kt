@@ -49,4 +49,43 @@ class HookConfigProviderRulesTest {
     fun `malformed json never leaks the original payload`() {
         assertEquals("[]", provider.filterMultiTargetRules("{not json", setOf("com.example.self"), 0))
     }
+
+    // ---- LSPatch 实时坐标通道的访问控制 ----
+
+    @Test
+    fun `live location is readable when the caller has an enabled rule`() {
+        assertTrue(provider.canCallerReadLive(setOf("com.example.self"), 0, json))
+    }
+
+    @Test
+    fun `apps without a rule fall back to the global simulation`() {
+        // 用户语义：没做这条分流，说明它应该跟随全局；不能像旧实现那样一律拒绝，
+        // 否则「只添加了 A 的分流」会让 B 的全局定位完全失效。
+        assertTrue(provider.canCallerReadLive(setOf("com.example.unknown"), 0, json))
+        assertFalse("没有包名就不能读", provider.canCallerReadLive(emptySet(), 0, json))
+    }
+
+    @Test
+    fun `paused rules fall back to the global simulation`() {
+        // 暂停不是「排除」：它只是不参与分流，所以要回退全局，仍然能读实时坐标；
+        // 真正的排除手段是 REAL_PASSTHROUGH。
+        val disabled = """[{"packageName":"com.example.self","userId":0,"isEnabled":false}]"""
+        assertTrue(provider.canCallerReadLive(setOf("com.example.self"), 0, disabled))
+        val passThrough = """[{"packageName":"com.example.self","userId":0,"mode":"REAL_PASSTHROUGH"}]"""
+        assertFalse(provider.canCallerReadLive(setOf("com.example.self"), 0, passThrough))
+    }
+
+    @Test
+    fun `live location respects the work profile user`() {
+        // 主用户规则不应该让分身实例（userId=999）拿到数据，反过来也一样。
+        assertTrue(provider.canCallerReadLive(setOf("com.example.self"), 999, json))
+        val onlyMainUser = """[{"packageName":"com.example.self","userId":0}]"""
+        assertTrue("分身没有自己的规则时回退全局", provider.canCallerReadLive(setOf("com.example.self"), 999, onlyMainUser))
+    }
+
+    @Test
+    fun `empty rule set means global mode and is readable`() {
+        assertTrue(provider.canCallerReadLive(setOf("com.example.self"), 0, ""))
+        assertTrue(provider.canCallerReadLive(setOf("com.example.self"), 0, "[]"))
+    }
 }

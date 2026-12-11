@@ -24,9 +24,18 @@ sealed interface RuleDecision {
     data class Spoof(val rule: TargetAppRule) : RuleDecision
 
     /**
-     * 命中但"不要伪造"：规则被暂停（`isEnabled=false`）或显式设为透传真实位置
-     * （`mode=REAL_PASSTHROUGH`）。此时必须原样透出真实定位，**不能**回落到全局模拟点，
-     * 否则"暂停某应用"会把该应用变成全局模拟点。
+     * 命中但**暂停**（`isEnabled=false`）：不参与分流，回退全局逻辑。
+     *
+     * 这是用户可见的优先级：分流启用 → 用分流点；分流暂停 → 回到全局；
+     * 全局也没开 → 才是真实物理位置。旧实现把「暂停」按「强制透传」处理，
+     * 于是暂停分流会跳过全局直接回到真实位置。
+     */
+    data object Suspended : RuleDecision
+
+    /**
+     * 命中但"不要伪造"：显式设为透传真实位置（`mode=REAL_PASSTHROUGH`）。
+     * 此时必须原样透出真实定位，**不能**回落到全局模拟点，
+     * 否则"排除某应用"会把该应用变成全局模拟点。
      */
     data object PassThrough : RuleDecision
 
@@ -59,9 +68,9 @@ object TargetRuleResolver {
             ?: rules[packageName]
             ?: return RuleDecision.NoRule
 
-        if (!rule.isEnabled || rule.mode == "REAL_PASSTHROUGH") {
-            return RuleDecision.PassThrough
-        }
+        // 优先级：暂停 → 回退全局；显式透传 → 真实位置；启用 → 规则点。
+        if (!rule.isEnabled) return RuleDecision.Suspended
+        if (rule.mode == "REAL_PASSTHROUGH") return RuleDecision.PassThrough
         return RuleDecision.Spoof(rule)
     }
 }

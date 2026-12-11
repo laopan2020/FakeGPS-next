@@ -54,6 +54,19 @@ class PermissionCoordinator @Inject constructor(
             return PermissionIssueType.NONE
         }
 
+        // 1.6 LSPatch：模块被 LSPatch 嵌进**目标应用**，改写发生在目标进程内部，
+        //     本机既不需要 addTestProvider，也不需要 appops android:mock_location。
+        //     这里必须单独判断：LSPatch 没有全局框架，isLsposedHookReallyActive 恒为 false，
+        //     若沿用上面的分支就会把用户强行挡回「去开发者选项勾选」。
+        if (HookChannelPrefs.isLspatch(context)) {
+            if (rootBridge.isRootAvailable()) {
+                // 有 root 时顺手把 Provider 兜底备好（目标应用没被注入时还能用系统 MockProvider）。
+                runCatching { rootBridge.grantMockLocation(context.packageName) }
+            }
+            Diag.d(TAG, "LSPatch channel — mock provider permission not required")
+            return PermissionIssueType.NONE
+        }
+
         // 2. Root 模式自动授权与放行
         val isRootMode = InjectionModePrefs.isRootMode(context)
         if (isRootMode && rootBridge.isRootAvailable()) {

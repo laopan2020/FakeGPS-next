@@ -1147,8 +1147,10 @@ fun MapScreen(
                     }
                 }
 
-                if (activeMapTab == MapTab.LOCATION) {
-                    // Location Mode: Per-App Diversion & Global Capsules
+                if (activeMapTab == MapTab.LOCATION || activeMapTab == MapTab.ROUTE) {
+                    // Location / Route Mode: Per-App Diversion & Global Capsules
+                    // 路线页也需要「全局通用 / 分流应用」：选了分流后，本次路线只让该应用跟随，
+                    // 没选则所有被注入应用一起走这条路线。
                     LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1424,11 +1426,13 @@ fun MapScreen(
                             shape = AppShapes.chip,
                             color = when (hookChannelStatus.active) {
                                 com.mockrun.app.hook.ActiveChannel.LSPOSED -> MaterialTheme.colorScheme.primaryContainer
+                                com.mockrun.app.hook.ActiveChannel.LSPATCH -> MaterialTheme.colorScheme.tertiaryContainer
                                 com.mockrun.app.hook.ActiveChannel.PROVIDER_ONLY -> AppSemanticColors.current.warningContainer
                                 com.mockrun.app.hook.ActiveChannel.NONE -> MaterialTheme.colorScheme.errorContainer
                             },
                             contentColor = when (hookChannelStatus.active) {
                                 com.mockrun.app.hook.ActiveChannel.LSPOSED -> MaterialTheme.colorScheme.onPrimaryContainer
+                                com.mockrun.app.hook.ActiveChannel.LSPATCH -> MaterialTheme.colorScheme.onTertiaryContainer
                                 com.mockrun.app.hook.ActiveChannel.PROVIDER_ONLY -> AppSemanticColors.current.onWarningContainer
                                 com.mockrun.app.hook.ActiveChannel.NONE -> MaterialTheme.colorScheme.onErrorContainer
                             }
@@ -1437,6 +1441,8 @@ fun MapScreen(
                                 text = hookChannelStatus.shortLabel,
                                 color = if (hookChannelStatus.active == com.mockrun.app.hook.ActiveChannel.LSPOSED) {
                                     MaterialTheme.colorScheme.onPrimaryContainer
+                                } else if (hookChannelStatus.active == com.mockrun.app.hook.ActiveChannel.LSPATCH) {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
                                 } else if (hookChannelStatus.active == com.mockrun.app.hook.ActiveChannel.PROVIDER_ONLY) {
                                     AppSemanticColors.current.onWarningContainer
                                 } else {
@@ -1916,8 +1922,10 @@ fun MapScreen(
         AppPickerBottomSheet(
             onDismissRequest = { showMapAppPickerSheet = false },
             existingRules = multiTargetRules,
-            initialLatitude = locationAimingCoord.first,
-            initialLongitude = locationAimingCoord.second,
+            initialLatitude = (pointMockLocation ?: selectedTargetLocation)?.latitude
+                ?: locationAimingCoord.first,
+            initialLongitude = (pointMockLocation ?: selectedTargetLocation)?.longitude
+                ?: locationAimingCoord.second,
             onAppSelected = { newRule ->
                 hasUserTookOverCamera = true
                 simulationViewModel.addOrUpdateMultiTargetRule(newRule)

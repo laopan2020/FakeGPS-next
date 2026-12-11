@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import com.mockrun.app.hook.XposedStatusHelper
 import com.mockrun.app.util.Diag
+import com.mockrun.app.util.HookChannel
 import com.mockrun.app.util.HookChannelPrefs
 import com.mockrun.app.util.logFailure
 import java.util.Collections
@@ -67,6 +68,16 @@ class MockLocationEngine(private val context: Context) {
 
     @Synchronized
     fun register(forceProvider: Boolean = false): Boolean {
+        // LSPatch：**永远不用系统 test provider**。
+        //
+        // test provider 是系统级的：一旦注册，所有应用（包括没有分流规则的）都会看到
+        // 同一份坐标，直接破坏「分流优先、全局兜底」的语义 —— 真机表现就是
+        // 「选了分流摇杆，结果全局都跟着动」。目标应用由进程内 hook 改写，不需要 provider。
+        if (HookChannelPrefs.get(context) == HookChannel.LSPATCH) {
+            if (isRegistered) unregister()
+            Diag.i("MockLocationEngine", "LSPatch channel — system test providers disabled")
+            return true
+        }
         // hook 通道可用时不注册 test provider：
         //  1) 不依赖 appops，彻底避开 SecurityException（无 op 时注册必然抛）；
         //  2) 不给所有位置盖上 mock 标记 —— 那是反作弊最直接的指纹；
@@ -74,13 +85,21 @@ class MockLocationEngine(private val context: Context) {
         // 判据必须是「hook 真的拿到了 active 配置」，而不是「hook 通道可用」：
         // 可用只代表框架活着，配置没送到时 hook 什么都不会做 —— 那样跳过 Provider
         // 就等于两条路都没了（踩过一次，结果是"完全没效果"）。
-        val lastHardwareReport = readSystemProperty("debug.fakegps.hardware_time").toLongOrNull() ?: 0L
-        val hasRecentHardwareFix = System.currentTimeMillis() - lastHardwareReport in 0..15_000L
-        if (!forceProvider && hasRecentHardwareFix &&
+        //
+        // LSPatch 例外：模块在**目标应用进程**里改写，不依赖系统是否上报过硬件点位，
+        // 所以不需要 hasRecentHardwareFix 这个前提；只要应用侧在发布配置就跳过 Provider，
+        // 否则室内无 GNSS fix 时会被强制注册 test provider（无授权就失败 → 模拟起不来）。
+        val channel = HookChannelPrefs.get(context)
+        val hasRecentHardwareFix = runCatching {
+            val lastHardwareReport = readSystemProperty("debug.fakegps.hardware_time").toLongOrNull() ?: 0L
+            System.currentTimeMillis() - lastHardwareReport in 0..15_000L
+        }.getOrDefault(false)
+        if (!forceProvider &&
             HookChannelPrefs.isHookChannelUsable(context, XposedStatusHelper.isLsposedHookReallyActive(context)) &&
-            com.mockrun.app.hook.HookStateBridge.isHookActive
+            com.mockrun.app.hook.HookStateBridge.isHookActive &&
+            (channel == HookChannel.LSPATCH || hasRecentHardwareFix)
         ) {
-            Diag.i("MockLocationEngine", "hook channel active + recent hardware fix — skipping test provider registration")
+            Diag.i("MockLocationEngine", "hook channel active (channel=$channel) — skipping test provider registration")
             return true
         }
         if (!forceProvider && !hasRecentHardwareFix) {
@@ -225,6 +244,13 @@ class MockLocationEngine(private val context: Context) {
         }
 
         if (!isRegistered || activeProviders.isEmpty()) {
+            // LSPatch 通道下真正的改写发生在目标应用进程里，本机 Provider 只是可选兜底。
+            // 而且 test provider 是系统级的，注册后会让所有应用都看到同一份坐标，
+            // 破坏「分流优先」的语义 —— 所以该通道下直接跳过注入。
+            if (HookChannelPrefs.get(context) == HookChannel.LSPATCH) {
+                if (isRegistered) unregister()
+                return
+            }
             if (!register()) return
         }
 

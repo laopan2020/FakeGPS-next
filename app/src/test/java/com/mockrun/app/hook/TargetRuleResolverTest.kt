@@ -57,9 +57,9 @@ class TargetRuleResolverTest {
     }
 
     @Test
-    fun `paused rule passes through real location instead of inheriting global spoof`() {
+    fun `paused rule falls back to global logic instead of forcing real location`() {
         val cache = cacheOf(rule("com.example.right", enabled = false))
-        assertEquals(RuleDecision.PassThrough, TargetRuleResolver.resolve(cache, "com.example.right", 0))
+        assertEquals(RuleDecision.Suspended, TargetRuleResolver.resolve(cache, "com.example.right", 0))
     }
 
     @Test

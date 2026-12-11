@@ -7,6 +7,9 @@ enum class ActiveChannel {
     /** 框架层改写（system_server / 作用域应用）在跑。 */
     LSPOSED,
 
+    /** LSPatch：模块被嵌进目标应用，在目标进程内改写定位 API（无 system_server 侧改写）。 */
+    LSPATCH,
+
     /** 只有应用层 MockProvider：系统服务、地图/社交 SDK 仍可能拿到真实位置。 */
     PROVIDER_ONLY,
 
@@ -55,6 +58,35 @@ data class HookChannelStatus(
                     )
                 } else {
                     HookChannelStatus(ActiveChannel.NONE, "未启动", "当前没有正在运行的模拟定位", warn = false)
+                }
+            }
+
+            // 1.5 LSPatch：没有全局框架可探测，判据是「用户选了它 + 应用侧确实在发布配置」。
+            //     不能复用下面的 isLsposedAlive —— 该值由 system_server 心跳/模块自激活得出，
+            //     LSPatch 场景下必然为 false，复用会让状态永远显示「未生效」。
+            if (preference == HookChannel.LSPATCH) {
+                if (!isMockActive) {
+                    return HookChannelStatus(
+                        ActiveChannel.NONE,
+                        "未启动",
+                        "LSPatch 通道已就绪：开始模拟后，被 LSPatch 注入过的目标应用会实时跟随",
+                        warn = false
+                    )
+                }
+                return if (hookConfigActive) {
+                    HookChannelStatus(
+                        ActiveChannel.LSPATCH,
+                        "LSPatch",
+                        "目标应用进程内改写运行中（含路线模拟与悬浮摇杆的实时坐标同步）",
+                        warn = false
+                    )
+                } else {
+                    HookChannelStatus(
+                        ActiveChannel.NONE,
+                        "未生效",
+                        "已选择 LSPatch 通道，但应用侧没有在发布模拟配置：请先点开始，并确认目标应用已用 LSPatch 注入本模块",
+                        warn = true
+                    )
                 }
             }
 

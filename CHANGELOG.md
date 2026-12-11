@@ -8,6 +8,129 @@
 
 ---
 
+## [2.5.2-lspatch.8] - 2026-12-11
+
+> 切换胶囊不再搬动全局点：摇杆为每个范围维护自己的位置，全局点在切到分流时原样保留。
+
+### 修复 (Fixed)
+
+- **切换分流胶囊时全局点被改成该分流的点。** 上一版在切换胶囊时发送 `ACTION_SET_LOCATION`，把摇杆当前位置直接换成了分流的规则点；而摇杆位置同时驱动全局驻留点，于是「全局选的点」看起来变成了分流的点。现在切换走新的 `ACTION_SET_SCOPE`：摇杆服务在离开全局范围时先把全局位置存下来，再把**分流自己的点位**设为当前范围起点，全局位置不再被触碰；切回全局时恢复原值。
+- **分流范围下拖动摇杆不再拖动全局驻留点。** `stepMove` 只有全局范围才更新 `setPointMock`（即地图上的「虚拟定位驻留点」），分流漫游不再改写它。
+- 启动摇杆时若当前是分流胶囊，直接以该分流的点位作为起点，不再先落到全局位置。
+
+## [2.5.2-lspatch.7] - 2026-12-11
+
+> 手动选点优先于摇杆：给分流应用选了新点位后，摇杆起点立即搬过去，实时通道不再压住手动点。
+
+### 修复 (Fixed)
+
+- **手动选点在摇杆运行时立即生效。** 摇杆运行时实时通道每 100ms 发布的是摇杆自己的位置；给分流应用「设为分流定位点」只改了规则坐标，被实时通道压住，所以表现为「选了点却不动，关掉摇杆才跳过去」。现在 `updateMultiTargetLocation()` 在命中当前胶囊时会调用 `syncJoystickOrigin()`，把摇杆起点（以及当前注入点）搬到手动选择的坐标，随后拖动摇杆即从该点开始。
+- **手动开启虚拟定位时同步摇杆范围。** `startPointMock()` 在摇杆运行中除了搬起点，还会把 `EXTRA_TARGET_KEY` 一起下发，避免「给分流应用选了点，摇杆却还在按全局范围走」。
+
+### 验证 (Verified)
+
+- `:app:compileDebugKotlin` / 单元测试 / `:app:assembleRelease` 全部通过，签名与 2.5.2 官方包同一证书。
+
+## [2.5.2-lspatch.6] - 2026-12-11
+
+> 修复摇杆范围被异步清理覆盖的问题（胶囊切换后范围反转的根因），并把摇杆原点搬到所选分流点。
+
+### 修复 (Fixed)
+
+- **摇杆范围被 `MockLocationService` 的异步清理覆盖。** 开启摇杆时 `FloatingJoystickService` 会先停掉单点模拟（`stopPointMock → stopSelf`），而 `stopPointMock` / `onDestroy` / `onTaskRemoved` 里的 `setMovingSimulation(false, null)` 与 `update(false)` 是**异步**执行的，会晚于用户点击胶囊的那次范围更新落地，把 `moving_target` 覆盖回空（= 全局）。真机表现就是「选分流后动的却是全局」「再点回分流也不恢复」「关掉摇杆又正常」。
+  现在这三个清理路径都加了 `isJoystickActive` 守卫：摇杆活着时完全不碰 `HookStateBridge`。
+- **摇杆每 tick 自愈范围。** `HookStateBridge.ensureMovingSimulation()` 只在内存里对齐（必要时才发一次 su），`injectLocation` 每 tick 调用，任何晚到的清理都会在 100ms 内被纠正。
+- **切换胶囊不再让目标应用「先跳到全局」。** 选中分流时把摇杆原点搬到该分流的点位（`ACTION_SET_LOCATION`），目标应用从自己的点开始走，而不是从全局位置开始。
+- `setMovingSimulation` 增加变更判断，重复的 `startService`（改尺寸、改位置）不再重复发布属性。
+
+## [2.5.2-lspatch.5] - 2026-12-11
+
+> 修正「暂停分流应回退全局」的优先级，彻底禁用 LSPatch 下的系统 test provider，补齐规则优先与定向移动语义。
+
+### 修复 (Fixed)
+
+- **暂停分流不再跳过全局。** 旧实现把 `isEnabled=false` 和 `REAL_PASSTHROUGH` 都当成「透传真实位置」，于是一旦暂停某条分流，该应用直接掉回物理定位，完全无视仍在运行的全局模拟。新增 `RuleDecision.Suspended`：暂停 = 不参与分流 → 回退全局；全局没开才回退真实位置。真正的排除手段仍然是「透传真实位置」。
+- **LSPatch 通道彻底禁用系统 test provider。** `addTestProvider` 是系统级注入：只要它成功注册，所有应用（包括没有分流规则的）都会读到同一份坐标，直接破坏「分流优先、全局兜底」的语义。真机表现就是「打开全局后再加分流不生效，必须关掉全局」「选分流摇杆却把全局一起带着动」。现在该通道下 `register()` 直接不注册并清理已有 provider，改写完全交给目标进程内的 hook。
+- **分流应用优先级修正。** 全局路线 / 全局摇杆不再覆盖已有规则的应用（只有 `moving_target` 明确指向该规则时才跟随），与「分流 > 全局」一致；切回分流胶囊会立即恢复该应用的独立定位。
+- **新增分流继承当前模拟点。** 全局模拟进行中通过胶囊添加应用时，新规则的初始坐标取当前虚拟点位（而不是地图中心），添加后立刻与该点位一致，不会出现「加了分流却没变化」的错觉。
+
+### 验证 (Verified)
+
+- 单元测试全部通过（含更新后的 `TargetRuleResolver` 暂停语义、实时通道访问控制用例）。
+- `:app:assembleRelease` 通过，签名与 2.5.2 官方包同一证书。
+
+## [2.5.2-lspatch.4] - 2026-12-11
+
+> 悬浮摇杆改为跟随定位页胶囊：全局通用 = 所有注入应用一起漫游，选中分流 = 只有该应用跟随。
+
+### 变更 (Changed)
+
+- **摇杆漫游范围跟随定位页胶囊。** 启动摇杆时把当前 `activeTargetKey` 传给 `FloatingJoystickService`，由 `HookStateBridge.setMovingSimulation(true, targetKey)` 发布：选「全局通用」时 `moving_target` 为空，所有被注入应用一起漫游；选中某条分流时只有该应用跟随，其它应用保持自己的规则点或真实位置。
+- **运行中切换胶囊立即改范围。** `setActiveTargetKey` 在路线运行或摇杆运行时会直接更新内存态（同进程，不再额外拉起 `MockLocationService`）；停止摇杆恢复全局。
+
+## [2.5.2-lspatch.3] - 2026-12-11
+
+> 修复两处真机问题：LSPatch 全局模式对全部作用域应用不生效；定位模式下悬浮摇杆被残留分流选择缩窄成单应用。
+
+### 修复 (Fixed)
+
+- **LSPatch 全局模式的实时通道被陈旧 root 配置短路。** `getGlobalActiveLocation()` 原先按「先 root 通道、最后 Provider」的顺序找配置：`Settings.Global` 里的 `fake_gps_config` 是上一次 LSPosed/root 会话留下的，普通应用没有 `WRITE_SECURE_SETTINGS` 刷不掉，于是读到一条陈旧的 `isActive:false` 并「成功返回 inactive」，导致后面的免 Root 实时通道根本没机会执行。真机表现就是「不添加分流时通用模式对钉钉/QQ 无效，加一条分流反而好了」（分流路径在 Spoof 分支里先读实时通道）。
+  现在把 `getLiveLocation` 实时通道提到函数最前面（步骤 0），root 通道只作为它的兜底；Provider 侧仍会按通道与调用方规则做访问控制。
+- **悬浮摇杆被定位页残留的分流选择限制。** 摇杆启动时把 `activeTargetKey` 当作范围传给服务，用户之前选过某条分流时，`moving_target` 被写成该规则键，导致其它应用（含未添加分流的钉钉/QQ）拿不到坐标——表现为「摇杆没效果」。现在摇杆固定按全局漫游运行，不绑定胶囊选择。
+- **单点模式下不再被残留的 `moving_target` 误伤**：LSPosed 侧的范围判断现在只在 `debug.fakegps.is_route == 1` 时生效。
+
+### 验证 (Verified)
+
+- 单元测试全部通过；`:app:assembleRelease` 通过，签名与 2.5.2 官方包同一证书。
+
+## [2.5.2-lspatch.2] - 2026-12-11
+
+> 修正 LSPatch 的生效范围语义（全局 / 分流优先级），路线页补齐范围选择，通道弹窗套用应用主题。
+
+### 变更 (Changed)
+
+- **LSPatch 生效范围改为「全局兜底 + 分流优先」。** 旧实现里 `getLiveLocation` 只给「自己有启用中规则」的应用返回数据，一旦添加过任意分流，没被添加的应用（包括全局目标）就完全拿不到实时坐标，表现为「LSPatch 模式下全局定位没效果」。现在：没有任何分流规则 → 全局对所有被注入应用生效；有分流规则 → 命中自己规则的应用按规则坐标/规则路线（优先级高于全局），未命中的应用回退跟随全局；暂停与「透传真实位置」的规则照旧拿不到数据。
+- **路线/摇杆增加「全局通用 / 分流应用」范围。** 路线页顶部与定位页一致地展示「全局通用 + 各分流应用 + 添加分流」胶囊行；选全局时所有被注入应用一起走这条路线，选中某条分流时只有该应用跟随，其它应用保持自己的规则点或真实位置。运行中切换胶囊会立即改变范围（`ACTION_SET_TARGET_KEY`），不必停下重开。
+- **摇杆漫游同样支持范围**：跟随定位页当前的胶囊选择，默认全局。
+- **注入通道弹窗套用应用主题。** 对齐 `PermissionGuideDialog` 规格：液态玻璃下半透明 `surfaceContainerHigh`、`AppShapes.sheet` 圆角、零 tonal elevation、窗口背景模糊；三行选项改用应用自己的选中色（浅色 primary + 2dp 描边 / 深色 primaryContainer）与勾选图标，不再使用 Material 默认 RadioButton 灰底。
+
+### 修复 (Fixed)
+
+- 修复「LSPosed 作用域应用在全局路线时被规则静态点压住」的问题：连续移动类模拟（路线/摇杆）优先于规则静态点，单点驻留仍以规则坐标优先。
+- `HookStateBridge` 新增 `setMovingSimulation(moving, targetKey)`，同时发布 `debug.fakegps.is_route` 与 `debug.fakegps.moving_target`，LSPosed 客户端作用域也能按分流过滤。
+
+### 验证 (Verified)
+
+- 单元测试 205 项全过（26 套件，0 failure / 0 error），新增用例覆盖：无规则回退全局、禁用/透传规则拒绝、分身 user 维度、空规则全局模式。
+- `:app:compileDebugKotlin`、`:app:assembleRelease` 通过，签名与 2.5.2 官方包同一证书。
+
+## [2.5.2-lspatch.1] - 2026-12-11
+
+> 为 LSPatch 免 Root 注入补齐显式通道：静态分流、路线模拟与悬浮摇杆在目标进程中全部生效。
+
+### 新增 (Added)
+
+- **注入通道新增 LSPatch。** 通道选择从「点一下循环切换」改为三选一弹窗（Provider / LSPosed / LSPatch），每个通道带适用条件说明。LSPatch 不计入 LSPosed 存活性判据——它没有全局框架可探测，用户显式选择即视为可用。状态胶囊新增 `ActiveChannel.LSPATCH`（三级色），正在模拟但未发布配置时照样报警。
+- **ContentProvider 新增 `getLiveLocation` 实时通道。** 目标应用进程内的模块通过 Binder 逐 tick 读取应用内存中的当前模拟点，路线巡航与悬浮摇杆的移动坐标因此能在免 Root 条件下同步到目标进程；读取端 120ms 节流，避免高频定位 API 打满 Binder。
+- **访问控制按调用方自身规则收敛。** `getLiveLocation` 不对任意应用开放：可信 uid（本应用 / system / root / shell）直接放行；其它进程仅在 LSPatch 通道下、且分流规则为空或该包名有启用中规则时才返回数据。`getLocation` 的 uid 白名单保持不变。
+- **hook 新增第 7 条配置通道。** `getActiveLocation` 命中分流规则时优先读取实时通道，其次才是 `debug.fakegps.is_route` 属性与规则里的静态坐标；全局链路把 Provider 实时通道放在 6 条 root 通道之后作为免 Root 兜底。
+
+### 变更 (Changed)
+
+- **LSPatch 不写任何系统级坐标残留。** 该通道下 `HookStateBridge.update` 只更新内存态，跳过 setprop / `/data` 文件 / `Settings.Global` / su 发布；非 Root 机上不再每 250ms 白起一次 su 进程。
+- **Provider 注册在 LSPatch 下不再是致命错误。** `MockLocationEngine.register` 对 LSPatch 取消 `hasRecentHardwareFix` 前提；`MockLocationService` 单点/路线启动时若 test provider 注册失败但应用侧仍在发布配置，继续运行而不是报「请设置模拟位置应用」并 stopSelf；`inject()` 在该通道下未注册成功时直接跳过，不再每 tick 重试产生异常日志。
+- **权限门禁为 LSPatch 放行。** `PermissionCoordinator` 增加独立分支：LSPatch 不需要 `appops android:mock_location`，有 root 时仍顺手把 Provider 兜底备好。
+
+### 修复 (Fixed)
+
+- 修复 LSPatch 注入后只对「分流里的静态点位」生效、路线模拟与悬浮摇杆不动的问题：旧实现里目标进程只能通过 `getMultiTargetRules` 拿到规则里的静态坐标，实时坐标通道被 uid 白名单挡住。
+- 修复 LSPatch 场景下状态永远显示「未生效」的问题：判据从 LSPosed 存活性改为「用户选择 + 应用侧正在发布」。
+
+### 验证 (Verified)
+
+- `:app:compileDebugKotlin`、`:app:testDebugUnitTest`、`:app:assembleRelease` 全部通过；Release APK 使用仓库内置签名密钥（与 2.5.2 官方包同一证书 SHA-256 `0f8d4bea…2761e`），可直接覆盖安装。
+- 新增/更新单元测试：三通道循环、LSPatch 可用性与发布判定、`HookChannelStatus` 的 LSPatch 活跃/未发布/空闲三态、组合 warn 矩阵。
+
 ## [2.5.2] - 2026-12-09
 
 > 首屏定位到真机真实位置，路线页第一档可直接启动模拟，模拟参数跨会话保留。

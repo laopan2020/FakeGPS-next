@@ -40,6 +40,10 @@ class FloatingJoystickService : Service() {
         const val EXTRA_LATITUDE = "extra_latitude"
         const val EXTRA_LONGITUDE = "extra_longitude"
         const val EXTRA_SIZE_DP = "extra_size_dp"
+        /** 摇杆漫游的分流范围：null = 全局通用；非空 = `包名_用户id`，只让这条分流跟随。 */
+        const val EXTRA_TARGET_KEY = "extra_target_key"
+        /** 只切换范围，不动当前注入点（切换胶囊时用，避免把全局点搬走）。 */
+        const val ACTION_SET_SCOPE = "com.mockrun.app.joystick.ACTION_SET_SCOPE"
         const val PREFS_NAME = "fake_gps_joystick_prefs"
         const val KEY_JOYSTICK_SIZE = "pref_joystick_size_dp"
     }
@@ -59,6 +63,19 @@ class FloatingJoystickService : Service() {
     // Coordinates state: defaults to virtual mock location if set, else real physical location
     private var currentLat: Double = 39.9042
     private var currentLon: Double = 116.4074
+
+    /** 摇杆的生效范围：null = 全局；非空 = `包名_用户id`（跟随定位页胶囊）。 */
+    @Volatile
+    private var scopeTargetKey: String? = null
+
+    /**
+     * 全局范围的摇杆位置。
+     *
+     * 切到分流范围时把它存下来，切回全局时恢复——这样「切胶囊」只改变摇杆控制谁，
+     * 不会把全局点搬成某个分流的点。
+     */
+    @Volatile
+    private var globalPosition: Pair<Double, Double>? = null
 
     // Joystick size state (freely adjustable: 80dp to 240dp)
     private var currentJoystickSizeDp: Int = 130
@@ -105,6 +122,9 @@ class FloatingJoystickService : Service() {
 
         // 2. Mark joystick as active FIRST so MockLocationService does not unregister test provider!
         stateRepo.setJoystickActive(true)
+        // 摇杆属于「连续移动类」模拟：默认全局，onStartCommand 里再按 intent 的
+        // targetKey 覆盖成「只给某条分流」。
+        com.mockrun.app.hook.HookStateBridge.setMovingSimulation(true, null)
 
         // 3. Stop MockLocationService's point mock so only the joystick engine is active
         runCatching {
@@ -181,16 +201,68 @@ class FloatingJoystickService : Service() {
             .apply()
     }
 
+    /**
+     * 切换摇杆的生效范围。
+     *
+     * 关键点：**切换范围不移动全局点**。
+     * - 全局 → 分流：先存下当前（全局）位置，再把摇杆逻辑位置换成该分流的规则点位
+     *   （由 intent 带入）。目标应用从自己的点开始走，全局点原封不动。
+     * - 分流 → 全局：恢复之前存下的全局位置。
+     * - 同范围内改点位（手动选点）：直接采用新坐标。
+     */
+    private fun applyScope(newScope: String?, baseLat: Double?, baseLon: Double?) {
+        val previous = scopeTargetKey
+        if (previous == null && newScope != null) {
+            globalPosition = currentLat to currentLon
+        }
+        scopeTargetKey = newScope
+        when {
+            baseLat != null && baseLon != null -> {
+                currentLat = baseLat
+                currentLon = baseLon
+                if (newScope == null) globalPosition = baseLat to baseLon
+            }
+            newScope == null -> {
+                globalPosition?.let {
+                    currentLat = it.first
+                    currentLon = it.second
+                }
+            }
+        }
+        joystickDistanceMeters = 0.0
+        stateRepo.updateJoystickLocation(currentLat, currentLon)
+        com.mockrun.app.hook.HookStateBridge.setMovingSimulation(true, newScope)
+        injectCurrentLocation()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 摇杆的生效范围跟随定位页胶囊：有 extra 就用它（null/空 = 全局通用），
+        // 没有 extra（系统重建服务）则沿用现有范围。
+        // 范围切换走统一的 applyScope：切换时**不移动全局点**，
+        // 只是把摇杆的逻辑位置换成目标范围自己的起点（详见 applyScope 注释）。
+        if (intent != null && intent.hasExtra(EXTRA_TARGET_KEY)) {
+            val newScope = intent.getStringExtra(EXTRA_TARGET_KEY)?.takeIf { it.isNotBlank() }
+            val lat = if (intent.hasExtra(EXTRA_LATITUDE)) intent.getDoubleExtra(EXTRA_LATITUDE, currentLat) else null
+            val lon = if (intent.hasExtra(EXTRA_LONGITUDE)) intent.getDoubleExtra(EXTRA_LONGITUDE, currentLon) else null
+            applyScope(newScope, lat, lon)
+        }
         when (intent?.action) {
+            ACTION_SET_SCOPE -> {
+                // 范围切换本身已在上面的 applyScope 里处理完；这里不需要再做别的事。
+                Unit
+            }
             ACTION_SET_LOCATION -> {
                 val newLat = intent.getDoubleExtra(EXTRA_LATITUDE, currentLat)
                 val newLon = intent.getDoubleExtra(EXTRA_LONGITUDE, currentLon)
                 currentLat = newLat
                 currentLon = newLon
                 joystickDistanceMeters = 0.0
+                if (scopeTargetKey == null) {
+                    // 全局范围下手动选点：同步更新全局基准，切回全局时不会回到旧点。
+                    globalPosition = newLat to newLon
+                    stateRepo.setPointMock(true, WayPoint(currentLat, currentLon))
+                }
                 stateRepo.updateJoystickLocation(currentLat, currentLon)
-                stateRepo.setPointMock(true, WayPoint(currentLat, currentLon))
                 injectCurrentLocation()
             }
             ACTION_SET_SIZE -> {
@@ -678,7 +750,11 @@ class FloatingJoystickService : Service() {
         )
 
         stateRepo.updateJoystickLocation(currentLat, currentLon)
-        stateRepo.setPointMock(true, WayPoint(currentLat, currentLon))
+        // 只有全局范围的漫游才更新「驻留点」状态：分流范围下这个点属于全局，
+        // 拖动分流摇杆不应该把全局点一起搬走。
+        if (scopeTargetKey == null) {
+            stateRepo.setPointMock(true, WayPoint(currentLat, currentLon))
+        }
         injectLocation(point)
 
         val speedKmh = actualSpeedMps * 3.6f
@@ -703,6 +779,9 @@ class FloatingJoystickService : Service() {
     }
 
     private fun injectLocation(point: SimulatedPoint) {
+        // 每 tick 自愈一次范围（纯内存，不触发 su）：防止 MockLocationService 晚到的
+        // 停止/销毁清理把范围覆盖回全局。
+        com.mockrun.app.hook.HookStateBridge.ensureMovingSimulation(scopeTargetKey)
         mockEngine.inject(
             latitude = point.latitude,
             longitude = point.longitude,
@@ -781,6 +860,7 @@ class FloatingJoystickService : Service() {
         super.onDestroy()
         serviceScope.cancel()
         stateRepo.setJoystickActive(false)
+        com.mockrun.app.hook.HookStateBridge.setMovingSimulation(false, null)
         com.mockrun.app.hook.HookStateBridge.update(this, false)
         sensorEngine.updateTick(0f, 0f)
         releaseWakeLock()

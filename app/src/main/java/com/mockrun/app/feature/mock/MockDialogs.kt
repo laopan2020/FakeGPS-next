@@ -4,16 +4,28 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.mockrun.app.core.designsystem.AppSelectionColors
+import com.mockrun.app.core.designsystem.AppSelectionPalette
 import com.mockrun.app.core.designsystem.AppSemanticColors
+import com.mockrun.app.core.designsystem.AppShapes
+import com.mockrun.app.core.designsystem.GlassDialogWindowEffect
+import com.mockrun.app.core.designsystem.LocalLiquidGlassEnabled
+import com.mockrun.app.core.designsystem.minTouchTarget
 import com.mockrun.app.core.location.RootSuBridge
 import com.mockrun.app.util.logFailure
 import kotlinx.coroutines.NonCancellable
@@ -297,4 +309,161 @@ fun KeepAliveGuideDialog(
             }
         }
     )
+}
+
+/**
+ * 注入通道选择器。
+ *
+ * 视觉规格对齐 [PermissionGuideDialog]：液态玻璃下用半透明 surfaceContainerHigh、
+ * sheet 圆角、零 tonal elevation，并启用窗口背景模糊；三行选项用应用自己的
+ * 选中色（浅色下 primary + 2dp 描边，深色下 primaryContainer），不再使用
+ * Material 默认的 RadioButton 灰底，避免与整体主题脱节。
+ *
+ * 之所以从「点一下循环切换」改成弹窗：三个通道的适用场景完全不同
+ * （Provider / LSPosed / LSPatch），循环切换时用户看不到全貌，也容易切过头。
+ */
+@Composable
+fun HookChannelPickerDialog(
+    current: com.mockrun.app.util.HookChannel,
+    onSelect: (com.mockrun.app.util.HookChannel) -> Unit,
+    onDismissRequest: () -> Unit
+) {
+    val isLiquidGlass = LocalLiquidGlassEnabled.current
+    val selection = AppSelectionColors.current
+
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        containerColor = if (isLiquidGlass) {
+            MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        tonalElevation = 0.dp,
+        shape = AppShapes.sheet,
+        title = {
+            Column {
+                GlassDialogWindowEffect(isLiquidGlass)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "注入通道",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismissRequest) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "关闭",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                HookChannelOption(
+                    channel = com.mockrun.app.util.HookChannel.PROVIDER,
+                    current = current,
+                    title = "系统 MockProvider",
+                    subtitle = "兼容性最好；需在开发者选项把本应用设为模拟位置应用",
+                    selection = selection,
+                    onSelect = onSelect
+                )
+                HookChannelOption(
+                    channel = com.mockrun.app.util.HookChannel.LSPOSED,
+                    current = current,
+                    title = "LSPosed",
+                    subtitle = "需 Root + LSPosed，并在作用域勾选系统框架；可做系统级全局改写",
+                    selection = selection,
+                    onSelect = onSelect
+                )
+                HookChannelOption(
+                    channel = com.mockrun.app.util.HookChannel.LSPATCH,
+                    current = current,
+                    title = "LSPatch",
+                    subtitle = "免 Root：用 LSPatch 把本模块注入目标应用；支持全局与分流范围的路线/摇杆",
+                    selection = selection,
+                    onSelect = onSelect
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onDismissRequest,
+                modifier = Modifier.minTouchTarget()
+            ) {
+                Text(
+                    "取消",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    )
+}
+
+@Composable
+private fun HookChannelOption(
+    channel: com.mockrun.app.util.HookChannel,
+    current: com.mockrun.app.util.HookChannel,
+    title: String,
+    subtitle: String,
+    selection: AppSelectionPalette,
+    onSelect: (com.mockrun.app.util.HookChannel) -> Unit
+) {
+    val selected = channel == current
+    Surface(
+        shape = AppShapes.panel,
+        color = if (selected) selection.primaryContainer else selection.unselectedContainer,
+        contentColor = if (selected) selection.onPrimaryContainer else selection.unselectedContent,
+        border = BorderStroke(
+            width = if (selected) selection.selectedBorderWidth else 1.dp,
+            color = if (selected) selection.selectedOutline else selection.unselectedOutline
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onSelect(channel) }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (selected) selection.onPrimaryContainer else selection.unselectedContent
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (selected) {
+                        selection.onPrimaryContainer.copy(alpha = 0.82f)
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+            if (selected) {
+                Icon(
+                    Icons.Default.Check,
+                    contentDescription = "已选中",
+                    tint = selection.onPrimaryContainer,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
 }
