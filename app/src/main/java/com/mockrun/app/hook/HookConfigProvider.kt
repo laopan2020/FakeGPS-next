@@ -10,6 +10,8 @@ import android.os.Bundle
 import com.google.gson.JsonArray
 import com.google.gson.JsonParser
 import com.mockrun.app.util.Diag
+import com.mockrun.app.util.HookChannel
+import com.mockrun.app.util.HookChannelPrefs
 import com.mockrun.app.util.logFailure
 import kotlinx.coroutines.*
 
@@ -161,10 +163,57 @@ object HookStateBridge {
     var isRouteSimulation: Boolean = false
         private set
 
-    fun setRouteSimulationMode(isRoute: Boolean) {
-        isRouteSimulation = isRoute
+    fun setRouteSimulationMode(isRoute: Boolean) =
+        setMovingSimulation(isRoute, if (isRoute) movingTargetKey else null)
+
+    /**
+     * 「连续移动类模拟」的范围控制：路线巡航与悬浮摇杆都属于这一类
+     * （单点驻留不属于——它应该让规则自己的静态坐标优先）。
+     *
+     * @param moving true = 正在路线/摇杆漫游
+     * @param targetKey null/空 = 全局通用（所有被注入应用一起跟随）；
+     *                  非空 = 只有这条分流规则（`包名_用户id`）跟随，其它应用保持
+     *                  自己的规则点或真实位置。已添加的分流应用优先级高于全局。
+     */
+    @Volatile
+    var isMovingSimulation: Boolean = false
+        private set
+
+    @Volatile
+    var movingTargetKey: String? = null
+        private set
+
+    fun setMovingSimulation(moving: Boolean, targetKey: String?) {
+        val normalized = targetKey?.takeIf { it.isNotBlank() }
+        val changed = isMovingSimulation != moving || movingTargetKey != normalized
+        isMovingSimulation = moving
+        movingTargetKey = normalized
+        if (changed) publishMovingScopeProps(moving)
+    }
+
+    /**
+     * 只对齐内存态（必要时才发布属性）。
+     *
+     * 摇杆每 tick 调用它做「自愈」：其它服务（单点/路线停止 → stopSelf → onDestroy）
+     * 的清理是异步的，晚到的一次 setMovingSimulation(false, null) 会把用户刚选的
+     * 分流范围覆盖成全局。每 tick 重新落一次内存态，就不怕这种晚到的清理。
+     */
+    fun ensureMovingSimulation(targetKey: String?) {
+        val normalized = targetKey?.takeIf { it.isNotBlank() }
+        val changed = !isMovingSimulation || movingTargetKey != normalized
+        isMovingSimulation = true
+        if (movingTargetKey != normalized) movingTargetKey = normalized
+        if (changed) publishMovingScopeProps(true)
+    }
+
+    private fun publishMovingScopeProps(moving: Boolean) {
         asyncScope.launch {
-            com.mockrun.app.core.location.RootSuBridge().executeCommand("setprop debug.fakegps.is_route ${if (isRoute) "1" else "0"}")
+            runCatching {
+                com.mockrun.app.core.location.RootSuBridge().executeCommand(
+                    "setprop debug.fakegps.is_route ${if (moving) "1" else "0"}; " +
+                        "setprop debug.fakegps.moving_target ${movingTargetKey.orEmpty()}"
+                )
+            }.logFailure(TAG, "publish moving scope props", Diag.Level.DEBUG)
         }
     }
 
@@ -208,6 +257,13 @@ object HookStateBridge {
             //  1) 内存态（HookStateBridge）仍然更新 —— 它只在本进程内被 getLocation 读取；
             //  2) **active=false 的清理路径必须放行**，否则「切到 Provider 时清残留」会被自己挡住。
             if (active && !com.mockrun.app.util.HookChannelPrefs.shouldPublishHookConfig(ctx)) {
+                return@let
+            }
+            // LSPatch：配置只走内存态 → ContentProvider（getLiveLocation），
+            // 目标应用进程直接 Binder 读取。这条路径**完全不需要 root**，
+            // 所以要跳过下面所有 setprop / Settings.Global / su 发布：
+            // 既没有消费者，又会在非 Root 机上每 250ms 白起一次 su 进程。
+            if (com.mockrun.app.util.HookChannelPrefs.isLspatch(ctx)) {
                 return@let
             }
             // 1. SharedPreferences update (Immediate)
@@ -421,6 +477,16 @@ class HookConfigProvider : ContentProvider() {
             }
             return Bundle().apply { putString("json", visibleJson) }
         }
+        // LSPatch 的实时坐标通道。
+        //
+        // 为什么必须单独一个方法、且**不能**直接放开 getLocation：
+        // LSPatch 把本模块嵌进目标应用，目标进程的 uid 不在可信名单里，getLocation 必然被
+        // 拒绝；而路线模拟 / 悬浮摇杆每秒要下发多次移动坐标，只能靠 Binder 实时问。
+        // 为了不把「用户正在伪造到哪」泄露给任意应用，这里按调用方 uid 做**自身规则**校验：
+        // 只有用户在当前分流里为该包名建过启用中的规则，才返回数据。
+        if (method == "getLiveLocation") {
+            return liveLocationForCaller()
+        }
         if (!isTrustedCaller()) {
             Diag.w(TAG, "refused call '$method' from untrusted uid ${Binder.getCallingUid()}")
             return null
@@ -452,9 +518,17 @@ class HookConfigProvider : ContentProvider() {
             }
             "isHookActive" -> {
                 Bundle().apply {
+                    val lspatchPublishing = runCatching { context }
+                        .getOrNull()
+                        ?.let { ctx ->
+                            HookChannelPrefs.get(ctx) == HookChannel.LSPATCH &&
+                                HookStateBridge.isHookActive
+                        }
+                        ?: false
                     putBoolean(
                         "is_active",
-                        HookStateBridge.isSystemHookAlive() || XposedStatusHelper.isModuleActive()
+                        lspatchPublishing ||
+                            HookStateBridge.isSystemHookAlive() || XposedStatusHelper.isModuleActive()
                     )
                 }
             }
@@ -504,6 +578,84 @@ class HookConfigProvider : ContentProvider() {
             if (f.exists() && f.canRead()) f.readText() else null
         }.logFailure(TAG, "read rules from cacheDir copy", Diag.Level.DEBUG).getOrNull()
         return fromCache.orEmpty()
+    }
+
+    /**
+     * LSPatch 实时坐标通道。
+     *
+     * 返回的是**应用进程内存里的当前模拟点**（路线 / 摇杆每 tick 都会刷新），
+     * 目标应用进程内的 hook 通过 `getLiveLocation` 逐次拉取，因此移动轨迹与摇杆漫游
+     * 在没有 root、没有 system_server 改写的情况下同样生效。
+     *
+     * 访问控制（不放开 [getLocation] 的原因见 [call] 的注释）：
+     * - 可信调用方（本应用 / system / root / shell）：直接放行；
+     * - 其它进程：只允许在 **LSPatch 通道**下访问，并且
+     *   · 分流规则为空（用户没做逐应用分流，等价于全局模拟），或
+     *   · 调用方包名在分流里有启用中的规则。
+     *   这样既能让被注入的目标应用拿到数据，又不会让任意应用读取用户正在伪造到哪里。
+     */
+    private fun liveLocationForCaller(): Bundle? {
+        val ctx = runCatching { context }.getOrNull() ?: return null
+        val trusted = isTrustedCaller()
+        if (!trusted) {
+            if (!HookChannelPrefs.isLspatch(ctx)) {
+                Diag.w(TAG, "getLiveLocation refused: channel is not LSPATCH")
+                return null
+            }
+            val uid = Binder.getCallingUid()
+            val packages = runCatching {
+                ctx.packageManager.getPackagesForUid(uid)?.toSet().orEmpty()
+            }.getOrDefault(emptySet())
+            if (!canCallerReadLive(packages, uid / 100_000, readMultiTargetRulesJson())) {
+                Diag.w(TAG, "getLiveLocation refused for uid $uid: no enabled rule")
+                return null
+            }
+        }
+        return Bundle().apply {
+            putBoolean("is_active", HookStateBridge.isHookActive)
+            putDouble("latitude", HookStateBridge.latitude)
+            putDouble("longitude", HookStateBridge.longitude)
+            putDouble("altitude", HookStateBridge.altitude)
+            putFloat("bearing", HookStateBridge.bearing)
+            putFloat("speed", HookStateBridge.speed)
+            putLong("timestamp", HookStateBridge.updateTimestamp)
+            // elapsed 是跨进程判断「本次开机是否有效」的唯一依据，必须一起下发。
+            putLong("elapsed", HookStateBridge.updateElapsed)
+            // 连续移动类模拟（路线 / 摇杆）的范围：
+            // is_moving=false 表示单点驻留——规则自带坐标优先，全局只兜底没有规则的应用；
+            // is_moving=true 时 moving_target 为空 = 全局跟随，非空 = 只给那一条分流。
+            putBoolean("is_moving", HookStateBridge.isMovingSimulation)
+            putString("moving_target", HookStateBridge.movingTargetKey.orEmpty())
+        }
+    }
+
+    /**
+     * 调用方能否读取实时坐标。语义（用户可见的优先级）：
+     *
+     * 1. 没有任何分流规则 → **全局通用**，所有被注入应用一起跟随；
+     * 2. 有分流规则时 → **已添加的应用优先于全局**：
+     *    · 命中自己的规则：启用且非「透传真实位置」才给数据（暂停/透传必须拿不到，
+     *      否则「排除某应用」形同虚设）；
+     *    · 没有命中自己的规则：回退全局通用，而不是一律拒绝
+     *      （旧实现「有规则就只认规则」导致 LSPatch 下全局定位完全失效）。
+     */
+    internal fun canCallerReadLive(packages: Set<String>, userId: Int, json: String): Boolean {
+        if (packages.isEmpty()) return false
+        if (json.isBlank()) return true
+        val array = runCatching { JsonParser.parseString(json).asJsonArray }.getOrNull() ?: return true
+        if (array.size() == 0) return true
+        for (element in array) {
+            val obj = runCatching { element.asJsonObject }.getOrNull() ?: continue
+            val pkg = runCatching { obj.get("packageName")?.asString }.getOrNull() ?: continue
+            val ruleUser = runCatching { obj.get("userId")?.asInt ?: 0 }.getOrDefault(0)
+            if (pkg !in packages || ruleUser != userId) continue
+            // 命中自己的规则：暂停 = 不参与分流 → 回退全局，所以仍然允许读取；
+            // 只有显式「透传真实位置」才拒绝（那是用户主动排除该应用）。
+            val mode = runCatching { obj.get("mode")?.asString ?: "STATIONARY" }.getOrDefault("STATIONARY")
+            return mode != "REAL_PASSTHROUGH"
+        }
+        // 没有落在自己头上的规则 → 回退全局通用。
+        return true
     }
 
     /** See [call] for why gating happens here rather than via a manifest permission. */

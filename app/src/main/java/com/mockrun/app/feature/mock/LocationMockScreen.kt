@@ -75,6 +75,7 @@ fun LocationMockScreen(
 
     // State from ViewModel
     val isJoystickRunning by simulationViewModel.isJoystickActive.collectAsState()
+    val activeTargetKey by simulationViewModel.activeTargetKey.collectAsState()
     val isPointMockActive by simulationViewModel.isPointMockActive.collectAsState()
     val pointMockLocation by simulationViewModel.pointMockLocation.collectAsState()
     val joystickLocation by simulationViewModel.joystickLocation.collectAsState()
@@ -276,6 +277,7 @@ fun LocationMockScreen(
     }
 
     var showHelpSheet by remember { mutableStateOf(false) }
+    var showHookChannelPicker by remember { mutableStateOf(false) }
     var showWeChatGuideSheet by remember { mutableStateOf(false) }
     var showTroubleshootHint by remember { mutableStateOf(false) }
 
@@ -785,6 +787,24 @@ fun LocationMockScreen(
                             } else {
                                 if (checked) {
                                     val intent = Intent(context, FloatingJoystickService::class.java)
+                                    // 摇杆跟随定位页的胶囊选择：全局通用 → 所有应用一起漫游；
+                                    // 选中某条分流 → 只有该应用跟随，且从**该分流自己的点**起步
+                                    // （不把全局点搬过去）。
+                                    val activeRule = multiTargetRules.firstOrNull { it.key == activeTargetKey }
+                                    intent.putExtra(
+                                        FloatingJoystickService.EXTRA_TARGET_KEY,
+                                        activeTargetKey ?: ""
+                                    )
+                                    if (activeRule != null) {
+                                        intent.putExtra(
+                                            FloatingJoystickService.EXTRA_LATITUDE,
+                                            activeRule.latitude
+                                        )
+                                        intent.putExtra(
+                                            FloatingJoystickService.EXTRA_LONGITUDE,
+                                            activeRule.longitude
+                                        )
+                                    }
                                     ContextCompat.startForegroundService(context, intent)
                                     Toast.makeText(context, "万向悬浮摇杆已启动", Toast.LENGTH_SHORT).show()
                                 } else {
@@ -985,32 +1005,16 @@ fun LocationMockScreen(
             // 停机清理方式完全不同，不能混在同一个开关里。
             Md3SettingRow(
                 title = "注入通道",
-                subtitle = when (hookChannel) {
-                    HookChannel.LSPOSED -> "LSPosed 框架层（高级/实验）：需已激活并勾选系统框架；部分设备可能无效"
-                    HookChannel.PROVIDER, HookChannel.AUTO -> "系统 MockProvider（默认）：兼容性最好；不向 LSPosed 发布配置，无坐标残留"
-                },
+                subtitle = HookChannelPrefs.describe(hookChannel),
                 icon = Icons.Default.Tune,
                 tone = when (hookChannel) {
                     HookChannel.LSPOSED -> Md3Tone.TERTIARY
+                    HookChannel.LSPATCH -> Md3Tone.PRIMARY
                     HookChannel.PROVIDER, HookChannel.AUTO -> Md3Tone.WARNING
                 },
                 trailingText = HookChannelPrefs.shortLabel(hookChannel),
                 showChevron = true,
-                onClick = {
-                    val next = HookChannelPrefs.next(hookChannel)
-                    HookChannelPrefs.set(context, next)
-                    hookChannel = next
-                    // 切到 Provider：立刻清掉已发布的 hook 配置。
-                    // 否则 setprop / /data 文件里的旧坐标没人消费，却对任何进程可读。
-                    if (next == HookChannel.PROVIDER) {
-                        HookStateBridge.clearPublishedState(context)
-                    }
-                    Toast.makeText(
-                        context,
-                        "注入通道：${HookChannelPrefs.shortLabel(next)}",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
+                onClick = { showHookChannelPicker = true }
             )
 
             Md3InsetDivider(startIndent = 72.dp)
@@ -1144,6 +1148,28 @@ fun LocationMockScreen(
 
     if (showHelpSheet) {
         UsageGuideDialog(onDismissRequest = { showHelpSheet = false })
+    }
+
+    if (showHookChannelPicker) {
+        HookChannelPickerDialog(
+            current = hookChannel,
+            onSelect = { picked ->
+                HookChannelPrefs.set(context, picked)
+                hookChannel = picked
+                showHookChannelPicker = false
+                // 离开「会写系统级残留」的通道时清一遍：setprop / /data 文件里的旧坐标
+                // 没人消费，却对任何进程可读。LSPatch 本身不写这些残留。
+                if (picked != HookChannel.LSPOSED) {
+                    HookStateBridge.clearPublishedState(context)
+                }
+                Toast.makeText(
+                    context,
+                    "注入通道：${HookChannelPrefs.shortLabel(picked)}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismissRequest = { showHookChannelPicker = false }
+        )
     }
 
     if (showWeChatGuideSheet) {

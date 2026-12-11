@@ -39,7 +39,8 @@ class SimulationViewModel @Inject constructor(
     val rootBridge: RootSuBridge,
     val multiTargetRepo: MultiTargetRepository,
     val permissionCoordinator: PermissionCoordinator,
-    private val lastMockSelectionStore: LastMockSelectionStore
+    private val lastMockSelectionStore: LastMockSelectionStore,
+    @dagger.hilt.android.qualifiers.ApplicationContext private val appContext: Context
 ) : ViewModel() {
 
     val state: StateFlow<SimulationState> = stateRepo.state
@@ -72,6 +73,46 @@ class SimulationViewModel @Inject constructor(
             stateRepo.updateSelectedTarget(rule.latitude, rule.longitude)
             lastMockSelectionStore.saveLocation(rule.latitude, rule.longitude)
         }
+        // 路线/摇杆运行中切换胶囊：立即改发布范围（全局 ↔ 某条分流）。
+        // 三个服务同进程，HookStateBridge 是内存态，直接改即可；
+        // 摇杆服务还要同步自己的 scopeTargetKey（它每 tick 会自愈范围），
+        // 否则下一 tick 会把刚改的范围覆盖回旧值。
+        val status = stateRepo.state.value.status
+        val routeActive = status is com.mockrun.app.domain.model.SimulationStatus.Running ||
+            status is com.mockrun.app.domain.model.SimulationStatus.Paused
+        if (routeActive) {
+            runCatching {
+                com.mockrun.app.hook.HookStateBridge.setMovingSimulation(true, rule?.key)
+            }
+        }
+        if (stateRepo.isJoystickActive.value) {
+            runCatching {
+                val intent = Intent(
+                    appContext,
+                    com.mockrun.app.core.location.FloatingJoystickService::class.java
+                ).apply {
+                    // 只切范围：广播级联（ACTION_SET_SCOPE）不会移动全局点，
+                    // 摇杆服务内部会把「分流自己的起点」换上来。
+                    action = com.mockrun.app.core.location.FloatingJoystickService.ACTION_SET_SCOPE
+                    putExtra(
+                        com.mockrun.app.core.location.FloatingJoystickService.EXTRA_TARGET_KEY,
+                        rule?.key ?: ""
+                    )
+                    if (rule != null) {
+                        // 分流范围的起点 = 该分流自己的点位（不是全局点）。
+                        putExtra(
+                            com.mockrun.app.core.location.FloatingJoystickService.EXTRA_LATITUDE,
+                            rule.latitude
+                        )
+                        putExtra(
+                            com.mockrun.app.core.location.FloatingJoystickService.EXTRA_LONGITUDE,
+                            rule.longitude
+                        )
+                    }
+                }
+                appContext.startService(intent)
+            }
+        }
     }
 
     fun addOrUpdateMultiTargetRule(rule: MultiTargetRule) {
@@ -95,6 +136,37 @@ class SimulationViewModel @Inject constructor(
         if (_activeTargetKey.value == key) {
             stateRepo.updateSelectedTarget(latitude, longitude)
             lastMockSelectionStore.saveLocation(latitude, longitude)
+            // 手动给分流应用选点：摇杆正在跑时把摇杆原点搬到这里。
+            // 否则实时通道会继续发布摇杆自己的位置，用户看到的是「选了点却不动，
+            // 关掉摇杆才跳过去」——手动点必须立刻生效，并由它决定摇杆起点。
+            syncJoystickOrigin(latitude, longitude)
+        }
+    }
+
+    /**
+     * 把悬浮摇杆的起点（以及当前注入点）搬到指定坐标。
+     *
+     * 只在摇杆运行时有意义：摇杆是「连续移动类」模拟的唯一数据源，
+     * 手动选点不搬原点的话，实时通道会一直发布摇杆原来的位置。
+     */
+    fun syncJoystickOrigin(latitude: Double, longitude: Double) {
+        if (!stateRepo.isJoystickActive.value) return
+        runCatching {
+            val intent = Intent(
+                appContext,
+                com.mockrun.app.core.location.FloatingJoystickService::class.java
+            ).apply {
+                action = com.mockrun.app.core.location.FloatingJoystickService.ACTION_SET_LOCATION
+                putExtra(
+                    com.mockrun.app.core.location.FloatingJoystickService.EXTRA_LATITUDE,
+                    latitude
+                )
+                putExtra(
+                    com.mockrun.app.core.location.FloatingJoystickService.EXTRA_LONGITUDE,
+                    longitude
+                )
+            }
+            appContext.startService(intent)
         }
     }
 
@@ -191,6 +263,15 @@ class SimulationViewModel @Inject constructor(
             lastMockSelectionStore.saveLocation(latitude, longitude)
             stateRepo.setPointMock(true, com.mockrun.app.domain.model.WayPoint(latitude, longitude))
             stateRepo.updateJoystickLocation(latitude, longitude)
+            // 选中了某条分流时，单点模拟也要落到该规则上：否则 hook 会给这条分流
+            // 使用规则里旧的坐标，用户看到的是「选了应用、点了新位置，应用却不动」。
+            _activeTargetKey.value?.let { key ->
+                multiTargetRepo.rules.value.firstOrNull { it.key == key }?.let { rule ->
+                    if (rule.latitude != latitude || rule.longitude != longitude) {
+                        multiTargetRepo.updateCoordinates(key, latitude, longitude)
+                    }
+                }
+            }
             com.mockrun.app.hook.HookStateBridge.update(context, true, latitude, longitude)
 
             if (stateRepo.isJoystickActive.value) {
@@ -198,6 +279,12 @@ class SimulationViewModel @Inject constructor(
                     action = com.mockrun.app.core.location.FloatingJoystickService.ACTION_SET_LOCATION
                     putExtra(com.mockrun.app.core.location.FloatingJoystickService.EXTRA_LATITUDE, latitude)
                     putExtra(com.mockrun.app.core.location.FloatingJoystickService.EXTRA_LONGITUDE, longitude)
+                    // 手动选点即新的摇杆起点；同时把范围对齐到当前胶囊，
+                    // 避免「点了分流应用的点位，摇杆却还在给全局走」。
+                    putExtra(
+                        com.mockrun.app.core.location.FloatingJoystickService.EXTRA_TARGET_KEY,
+                        _activeTargetKey.value
+                    )
                 }
                 context.startService(intent)
             } else {
@@ -267,6 +354,8 @@ class SimulationViewModel @Inject constructor(
                     putExtra(MockLocationService.EXTRA_ROUTE, route)
                 }
                 putExtra(MockLocationService.EXTRA_SPEED, speedKmh)
+                // 路线范围：全局通用（null）或只给当前选中的分流应用。
+                putExtra(MockLocationService.EXTRA_TARGET_KEY, _activeTargetKey.value)
             }
             ContextCompat.startForegroundService(context, intent)
         }

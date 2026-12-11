@@ -2764,7 +2764,7 @@ class XposedLocationHook : IXposedHookLoadPackage {
                 val userId = if (uid > 1000) uid / 100000 else 0
                 when (val decision = TargetRuleResolver.resolve(multiTargetCache, resolvedPkg, userId)) {
                     is RuleDecision.PassThrough -> {
-                        // 命中但暂停 / 显式透传：透出 100% 真实硬件位置（绝不回落到全局模拟点）
+                        // 显式「透传真实位置」：透出 100% 真实硬件位置（绝不回落到全局模拟点）。
                         return SpoofLocation(
                             isActive = false,
                             latitude = 0.0,
@@ -2776,12 +2776,28 @@ class XposedLocationHook : IXposedHookLoadPackage {
                         )
                     }
 
+                    RuleDecision.Suspended -> {
+                        // 分流暂停 = 这条规则不参与，回退全局（全局没开自然就是真实位置）。
+                        // 不能像旧实现那样直接 PassThrough —— 那会跳过全局。
+                    }
+
                     is RuleDecision.Spoof -> {
                         val rule = decision.rule
-                        // Route simulation is strictly global: if route cruising is running, all apps follow moving route
+                        // 分流规则的键与 app 侧 MultiTargetRule.key 对齐，供范围匹配使用。
+                        val ruleKey = "${rule.packageName}_${rule.userId}"
+                        // 实时通道（LSPatch 免 Root / 客户端作用域）：
+                        // 只有「连续移动类」模拟**且明确指向这条分流**时才覆盖规则坐标。
+                        // 全局路线/摇杆不覆盖分流应用 —— 分流优先级高于全局。
+                        fetchProviderLiveLocation(ruleKey)?.let { feed ->
+                            if (feed.isMoving && feed.movingTarget == ruleKey) return feed.location
+                        }
+                        // LSPosed 侧的范围信号同上：定向移动只给对应的分流。
                         val isRouteSimulating = runCatching { getSystemProperty("debug.fakegps.is_route") == "1" }.getOrDefault(false)
                         if (isRouteSimulating) {
-                            return getGlobalActiveLocation()
+                            val movingTarget = runCatching { getSystemProperty("debug.fakegps.moving_target") }.getOrDefault("")
+                            if (!movingTarget.isNullOrEmpty() && movingTarget == ruleKey) {
+                                return getGlobalActiveLocation()
+                            }
                         }
 
                         return SpoofLocation(
@@ -2812,6 +2828,38 @@ class XposedLocationHook : IXposedHookLoadPackage {
     private fun getGlobalActiveLocation(): SpoofLocation? {
         val now = SystemClock.elapsedRealtime()
         val nowMs = System.currentTimeMillis()
+
+        // 0. LSPatch 实时通道（免 Root）—— **必须排在所有 root 通道之前**。
+        //
+        // 踩过的坑：Settings.Global 里的 `fake_gps_config` 是上一次 LSPosed/root 会话
+        // 留下的，普通应用没有 WRITE_SECURE_SETTINGS 无法刷新它；于是后面的通道会读到
+        // 一条陈旧的 `isActive:false` 并「成功返回 inactive」，把这条唯一可用的免 Root
+        // 通道短路掉 —— 真机表现就是「LSPatch 下全局定位完全没效果，加一条分流反而好了」
+        // （分流路径在 Spoof 分支里先读实时通道，轮不到陈旧配置）。
+        //
+        // Provider 侧会自己判断通道与调用方规则，非 LSPatch 时快速返回 null（有 120ms 缓存）。
+        if (currentProcessPackage != "android") {
+            fetchProviderLiveLocation(null)?.let { feed ->
+                cachedLocation = feed.location
+                return feed.location
+            }
+        }
+
+        // 连续移动类模拟（路线/摇杆）限定到某条分流时，没有该规则的应用必须退回真实位置。
+        // 只在「确实在移动模拟」时才看范围，避免单点模式下被残留的 moving_target 误伤。
+        if (currentProcessPackage != "android") {
+            val isMovingSim = runCatching { getSystemProperty("debug.fakegps.is_route") == "1" }.getOrDefault(false)
+            if (isMovingSim) {
+                val movingTarget = runCatching { getSystemProperty("debug.fakegps.moving_target") }.getOrDefault("")
+                if (!movingTarget.isNullOrEmpty() &&
+                    movingTarget != currentProcessPackage &&
+                    !movingTarget.startsWith("$currentProcessPackage" + "_")
+                ) {
+                    return null
+                }
+            }
+        }
+
         // 先取一次快照再判断，避免「判断通过 → 另一线程置空 → !! 崩溃」的竞态
         val cached = cachedLocation
         if (now - lastCacheCheckTime < 60 && cached != null) {
@@ -3007,12 +3055,119 @@ class XposedLocationHook : IXposedHookLoadPackage {
             }
         }.logFailure(TAG, "channel 6: ContentProvider IPC getLocation", Diag.Level.DEBUG)
 
-        // Every one of the six channels failed to produce a location. The hook then returns null,
+        // 7. 已移除：LSPatch 实时通道现在排在本函数最前面（见步骤 0），
+        //    否则会被 Settings.Global 等陈旧 root 配置短路。
+
+        // Every one of the seven channels failed to produce a location. The hook then returns null,
         // callers read that as "no spoof", and the device quietly keeps reporting its real
         // position. This is the most consequential silent zero in the file.
-        Diag.w(TAG, "no spoof config from any of the 6 channels — reporting real location")
+        Diag.w(TAG, "no spoof config from any of the 7 channels — reporting real location")
         cachedLocation = null
         return null
+    }
+
+    /**
+     * 从本应用（FakeGPS 本体）的 ContentProvider 拉取**当前**模拟点。
+     *
+     * 用途：LSPatch 把本模块嵌进目标应用后，目标进程里没有 root、也没有 system_server 心跳，
+     * 1~6 号通道全部拿不到数据。这条通道走纯 Binder（Provider 在应用进程里读内存态），
+     * 因而路线模拟、悬浮摇杆这类**连续移动**的坐标也能逐 tick 同步过来。
+     *
+     * 为什么不用 `getLocation`：那个方法有 uid 白名单（只允许本应用 / system / root / shell），
+     * 目标应用进程必然被拒；且不能简单放开 —— 那会把用户正在伪造到哪里暴露给任意应用。
+     * 新方法在 Provider 侧按「调用方包名是否有启用中的分流规则」做二次校验。
+     *
+     * 120ms 缓存：定位 API 的调用频率远高于模拟刷新率（摇杆 10Hz），不节流会把
+     * Binder 队列打满；120ms 也保证摇杆移动在观感上是连续的。
+     */
+    @Volatile
+    private var lastLiveFetchAt: Long = 0L
+
+    @Volatile
+    private var lastLiveFetchRuleKey: String? = null
+
+    @Volatile
+    private var lastLiveFetchResult: LiveFeed? = null
+
+    /** Provider 实时通道的一帧：坐标 + 这次模拟是否属于「连续移动类」+ 该移动限定的分流键。 */
+    private data class LiveFeed(
+        val location: SpoofLocation,
+        val isMoving: Boolean,
+        val movingTarget: String
+    )
+
+    private fun fetchProviderLiveLocation(forRuleKey: String?): LiveFeed? {
+        // system_server 不能对 App 发起同步 Binder（Android 17 会抛 FLAG_ONEWAY 异常），
+        // 且 LSPatch 也永远不会把模块装进 system_server。
+        if (currentProcessPackage == "android") return null
+        val now = SystemClock.elapsedRealtime()
+        // 命中缓存的时间窗：拿到数据时 120ms（跟手），没拿到时 1s（避免每个进程每秒
+        // 8 次无意义的 Binder 往返；LSPosed/root 通道本来就不该走这里）。
+        val window = if (lastLiveFetchResult == null) 1_000L else 120L
+        val cacheHit = now - lastLiveFetchAt < window
+        // 缓存按「规则键」区分：路线限定到某条分流时，同一个进程可能先后以
+        // null / rule.key 两种身份查询，混用缓存会把「不该跟随」误判成跟随。
+        if (cacheHit && lastLiveFetchRuleKey == forRuleKey) return lastLiveFetchResult
+        lastLiveFetchAt = now
+        lastLiveFetchRuleKey = forRuleKey
+
+        val ctx = getAnyContext() ?: run {
+            lastLiveFetchResult = null
+            return null
+        }
+        val bundle = runCatching {
+            ctx.contentResolver.call(
+                Uri.parse("content://com.mockrun.app.hook.provider"),
+                "getLiveLocation",
+                null,
+                null
+            )
+        }.logFailure(TAG, "channel 7: ContentProvider getLiveLocation", Diag.Level.DEBUG).getOrNull()
+        if (bundle == null || !bundle.getBoolean("is_active", false)) {
+            lastLiveFetchResult = null
+            return null
+        }
+
+        // 连续移动类模拟（路线 / 摇杆）的生效范围：
+        //   · 无规则的调用方（forRuleKey=null）：目标为空才跟随，定向移动不给；
+        //   · 有规则的调用方：把范围一起带回去，由调用点判断「是不是给我的」
+        //     （规则应用优先级更高：全局移动不能覆盖它自己的分流点）。
+        val isMoving = bundle.getBoolean("is_moving", false)
+        val movingTarget = bundle.getString("moving_target", "").orEmpty()
+        if (isMoving && forRuleKey == null && movingTarget.isNotEmpty()) {
+            lastLiveFetchResult = null
+            return null
+        }
+
+        val lat = bundle.getDouble("latitude", 0.0)
+        val lon = bundle.getDouble("longitude", 0.0)
+        if (lat == 0.0 && lon == 0.0) {
+            lastLiveFetchResult = null
+            return null
+        }
+        val elapsed = bundle.getLong("elapsed", 0L)
+        if (!isLeaseValid(elapsed)) {
+            lastLiveFetchResult = null
+            return null
+        }
+        val ts = bundle.getLong("timestamp", 0L)
+        if (ts > 0L && System.currentTimeMillis() - ts > 20_000L) {
+            lastLiveFetchResult = null
+            return null
+        }
+
+        val loc = SpoofLocation(
+            isActive = true,
+            latitude = lat,
+            longitude = lon,
+            altitude = bundle.getDouble("altitude", 50.0),
+            bearing = bundle.getFloat("bearing", 0f),
+            speed = bundle.getFloat("speed", 0f),
+            timestamp = ts,
+            elapsed = elapsed
+        )
+        lastLiveFetchResult = LiveFeed(loc, isMoving, movingTarget)
+        return lastLiveFetchResult
     }
 
     private fun createSpoofedLocation(provider: String, spoof: SpoofLocation): Location {

@@ -16,6 +16,7 @@ import com.mockrun.app.domain.model.Route
 import com.mockrun.app.domain.model.RouteMode
 import com.mockrun.app.domain.model.SimulatedPoint
 import com.mockrun.app.util.Diag
+import com.mockrun.app.util.HookChannelPrefs
 import com.mockrun.app.util.logFailure
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.*
@@ -53,6 +54,8 @@ class MockLocationService : Service() {
         // Single-Point Virtual Location Actions
         const val ACTION_START_POINT_MOCK = "com.mockrun.app.ACTION_START_POINT_MOCK"
         const val ACTION_STOP_POINT_MOCK = "com.mockrun.app.ACTION_STOP_POINT_MOCK"
+        /** 运行中切换路线/摇杆的分流范围，不必停下重开。 */
+        const val ACTION_SET_TARGET_KEY = "com.mockrun.app.ACTION_SET_TARGET_KEY"
         const val EXTRA_LATITUDE = "extra_latitude"
         const val EXTRA_LONGITUDE = "extra_longitude"
 
@@ -61,6 +64,8 @@ class MockLocationService : Service() {
         const val EXTRA_SEEK_PROGRESS = "extra_seek_progress"
         const val EXTRA_ROUTE_MODE = "extra_route_mode"
         const val EXTRA_SEEK_DISTANCE_M = "extra_seek_distance_m"
+        /** 本次模拟的分流范围：null = 全局通用；非空 = `包名_用户id`，只让这条分流跟随。 */
+        const val EXTRA_TARGET_KEY = "extra_target_key"
 
         const val PROVIDER_NAME = LocationManager.GPS_PROVIDER
 
@@ -157,7 +162,7 @@ class MockLocationService : Service() {
                     } else {
                         startForeground(NOTIFICATION_ID, notif)
                     }
-                    startSimulation(route, speed, 0.0, modeOf(intent, route))
+                    startSimulation(route, speed, 0.0, modeOf(intent, route), intent.getStringExtra(EXTRA_TARGET_KEY))
                 }
             }
             ACTION_PAUSE -> pauseSimulation()
@@ -185,6 +190,14 @@ class MockLocationService : Service() {
                 val lon = intent.getDoubleExtra(EXTRA_LONGITUDE, 116.4074)
                 startPointMock(lat, lon)
             }
+            ACTION_SET_TARGET_KEY -> {
+                // 路线/摇杆已在跑时，切换「全局通用 ↔ 某条分流」立即生效：
+                // 只改发布范围，不动当前进度与速度。
+                com.mockrun.app.hook.HookStateBridge.setMovingSimulation(
+                    moving = true,
+                    targetKey = intent.getStringExtra(EXTRA_TARGET_KEY)
+                )
+            }
             ACTION_STOP_POINT_MOCK -> {
                 stopPointMock()
             }
@@ -210,8 +223,10 @@ class MockLocationService : Service() {
         Diag.i(TAG, "task removed by user — stopping mock and clearing hook state")
         runCatching { stopSimulation() }.logFailure(TAG, "stopSimulation on task removal")
         runCatching { stopPointMock() }.logFailure(TAG, "stopPointMock on task removal")
-        runCatching { com.mockrun.app.hook.HookStateBridge.update(this, false) }
-            .logFailure(TAG, "clear hook state on task removal")
+        if (!stateRepo.isJoystickActive.value) {
+            runCatching { com.mockrun.app.hook.HookStateBridge.update(this, false) }
+                .logFailure(TAG, "clear hook state on task removal")
+        }
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }.logFailure(TAG, "stopForeground on task removal")
         runCatching { stopSelf() }.logFailure(TAG, "stopSelf on task removal")
     }
@@ -344,9 +359,14 @@ class MockLocationService : Service() {
         releaseWakeLock()
         stateRepo.setPointMock(false)
         stateRepo.onStopped()
-        com.mockrun.app.hook.HookStateBridge.setRouteSimulationMode(false)
-        com.mockrun.app.hook.HookStateBridge.update(this, false)
-        CoordinateConverter.flushRealLocation(this)
+        // 摇杆正在跑时绝不能清移动范围：stopPointMock → stopSelf → onDestroy 是异步的，
+        // 晚到的这次清理会把用户刚点的分流胶囊覆盖回「全局」，表现就是
+        // 「选了分流摇杆，动的却是全局；再点回分流也不生效」。
+        if (!stateRepo.isJoystickActive.value) {
+            com.mockrun.app.hook.HookStateBridge.setMovingSimulation(false, null)
+            com.mockrun.app.hook.HookStateBridge.update(this, false)
+            CoordinateConverter.flushRealLocation(this)
+        }
     }
 
     // ---- Simulation Control ----
@@ -355,7 +375,8 @@ class MockLocationService : Service() {
         route: Route,
         speedKmh: Float,
         startDistanceMeters: Double,
-        mode: RouteMode = route.mode
+        mode: RouteMode = route.mode,
+        targetKey: String? = null
     ) {
         userStopped = false
         val sessionId = ++currentSessionId
@@ -381,19 +402,28 @@ class MockLocationService : Service() {
 
         // 先发布 active 配置，再决定是否注册 test provider：
         // 冷启动时 register() 读到的 isHookActive 必须已经是 true，否则会先给系统打上 mock 标记。
-        com.mockrun.app.hook.HookStateBridge.setRouteSimulationMode(true)
+        // targetKey 决定这条路线给谁走：null = 全局通用，非空 = 只有该分流应用跟随。
+        com.mockrun.app.hook.HookStateBridge.setMovingSimulation(true, targetKey)
         simRoute.waypoints.firstOrNull()?.let { start ->
             com.mockrun.app.hook.HookStateBridge.update(
                 this, true, start.latitude, start.longitude,
                 alt = 20.0, spd = speedKmh
             )
         }
-        if (!mockEngine.isRegistered() && !mockEngine.register(forceProvider = !hasHardwareFix)) {
-            com.mockrun.app.hook.HookStateBridge.update(this, false)
-            com.mockrun.app.hook.HookStateBridge.setRouteSimulationMode(false)
-            stateRepo.onError("权限不足：请在手机【开发者选项】中将 Fake GPS 设为「模拟位置信息应用」")
-            stopSelf()
-            return
+        if (!mockEngine.isRegistered() &&
+            !mockEngine.register(forceProvider = !hasHardwareFix && !HookChannelPrefs.isLspatch(this))
+        ) {
+            // LSPatch：Provider 注册失败不影响目标应用（改写发生在目标进程内），
+            // 只要应用侧还在发布实时坐标就继续跑。只有非 LSPatch 通道才当成致命错误。
+            if (HookChannelPrefs.isLspatch(this) && com.mockrun.app.hook.HookStateBridge.isHookActive) {
+                Diag.w(TAG, "LSPatch: test provider unavailable — continue with in-target hook only")
+            } else {
+                com.mockrun.app.hook.HookStateBridge.update(this, false)
+                com.mockrun.app.hook.HookStateBridge.setMovingSimulation(false, null)
+                stateRepo.onError("权限不足：请在手机【开发者选项】中将 Fake GPS 设为「模拟位置信息应用」")
+                stopSelf()
+                return
+            }
         }
 
         saveSimulationState(
@@ -499,9 +529,11 @@ class MockLocationService : Service() {
             MockLocationEngine.forceCleanAllTestProviders(this)
         }
         stateRepo.onStopped()
-        com.mockrun.app.hook.HookStateBridge.setRouteSimulationMode(false)
-        com.mockrun.app.hook.HookStateBridge.update(this, false)
-        CoordinateConverter.flushRealLocation(this)
+        if (!stateRepo.isJoystickActive.value) {
+            com.mockrun.app.hook.HookStateBridge.setMovingSimulation(false, null)
+            com.mockrun.app.hook.HookStateBridge.update(this, false)
+            CoordinateConverter.flushRealLocation(this)
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -570,7 +602,7 @@ class MockLocationService : Service() {
         simulationJob?.cancel()
         saveSimulationState(active = false)
         stateRepo.onStopped()
-        com.mockrun.app.hook.HookStateBridge.setRouteSimulationMode(false)
+        com.mockrun.app.hook.HookStateBridge.setMovingSimulation(false, null)
         pointMockJob?.cancel()
 
         // 同 route：先探测真实 fix，再发布配置并决定 Provider 兜底。
@@ -578,11 +610,18 @@ class MockLocationService : Service() {
             locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER) != null
         }.getOrDefault(false)
         com.mockrun.app.hook.HookStateBridge.update(this, true, lat, lon)
-        if (!mockEngine.isRegistered() && !mockEngine.register(forceProvider = !hasHardwareFix)) {
-            com.mockrun.app.hook.HookStateBridge.update(this, false, lat, lon)
-            stateRepo.onError("权限不足：请在手机【开发者选项】中将 Fake GPS 设为「模拟位置信息应用」")
-            stopSelf()
-            return
+        if (!mockEngine.isRegistered() &&
+            !mockEngine.register(forceProvider = !hasHardwareFix && !HookChannelPrefs.isLspatch(this))
+        ) {
+            // 同 startSimulation：LSPatch 通道下 Provider 注册失败不致命，目标进程内的模块仍会改写。
+            if (HookChannelPrefs.isLspatch(this) && com.mockrun.app.hook.HookStateBridge.isHookActive) {
+                Diag.w(TAG, "LSPatch: test provider unavailable — continue with in-target hook only")
+            } else {
+                com.mockrun.app.hook.HookStateBridge.update(this, false, lat, lon)
+                stateRepo.onError("权限不足：请在手机【开发者选项】中将 Fake GPS 设为「模拟位置信息应用」")
+                stopSelf()
+                return
+            }
         }
 
         savePointMockState(active = true, lat = lat, lon = lon)
@@ -660,9 +699,11 @@ class MockLocationService : Service() {
         pointMockJob?.cancel()
         savePointMockState(active = false)
         stateRepo.setPointMock(false)
-        com.mockrun.app.hook.HookStateBridge.update(this, false)
-        CoordinateConverter.flushRealLocation(this)
+        // 摇杆活着时不要碰 HookStateBridge：update(false) 会把 is_active 清掉，
+        // 摇杆的下一次注入之前目标应用会读到真实位置（观感就是「摇杆时好时坏」）。
         if (!stateRepo.isJoystickActive.value) {
+            com.mockrun.app.hook.HookStateBridge.update(this, false)
+            CoordinateConverter.flushRealLocation(this)
             mockEngine.unregister()
             MockLocationEngine.forceCleanAllTestProviders(this)
         }

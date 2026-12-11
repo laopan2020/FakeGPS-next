@@ -110,7 +110,7 @@ private const val BUILTIN_CHANGELOG = """【FakeGPS-next v2.5.1 更新日志】
 
 5. 应用独立分流：移除全局 kill-switch、空规则清缓存、按方法记账可重试、IPackageManager 兜底。
 
-6. 注入通道默认 Provider；LSPosed 改为手动高级选项，不再自动优先。Provider 通道不发布 hook 配置，消除坐标残留。
+6. 注入通道可选 Provider / LSPosed / LSPatch。LSPosed 需 Root 并勾选系统框架；LSPatch 免 Root，用 LSPatch 把本模块注入目标应用即可，路线模拟与悬浮摇杆的实时坐标会经 ContentProvider 同步到目标进程。Provider 通道不发布 hook 配置，无坐标残留。
 
 —— 以下为 v2.1.2 历史更新 ——
 

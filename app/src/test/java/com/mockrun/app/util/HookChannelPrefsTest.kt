@@ -31,8 +31,29 @@ class HookChannelPrefsTest {
     }
 
     @Test
+    fun `manual lspatch is preserved`() {
+        HookChannelPrefs.set(context, HookChannel.LSPATCH)
+        assertEquals(HookChannel.LSPATCH, HookChannelPrefs.get(context))
+    }
+
+    @Test
     fun `cycle never returns auto`() {
         assertEquals(HookChannel.LSPOSED, HookChannelPrefs.next(HookChannel.PROVIDER))
-        assertEquals(HookChannel.PROVIDER, HookChannelPrefs.next(HookChannel.LSPOSED))
+        assertEquals(HookChannel.LSPATCH, HookChannelPrefs.next(HookChannel.LSPOSED))
+        assertEquals(HookChannel.PROVIDER, HookChannelPrefs.next(HookChannel.LSPATCH))
+        assertEquals(HookChannel.LSPOSED, HookChannelPrefs.next(HookChannel.AUTO))
+    }
+
+    @Test
+    fun `lspatch is a framework layer channel but does not require a live framework`() {
+        // 发布配置：LSPatch 也要发布（走 Provider 内存态），否则 hook 拿不到坐标
+        HookChannelPrefs.set(context, HookChannel.LSPATCH)
+        assertEquals(true, HookChannelPrefs.shouldPublishHookConfig(context))
+        // 可用判定：LSPatch 没有全局框架可探测，用户显式选择即视为可用
+        assertEquals(true, HookChannelPrefs.isHookChannelUsable(context, lsposedAlive = false))
+        assertEquals(true, HookChannelPrefs.isLspatch(context))
+        // Provider 通道不该被 LSPatch 的宽松判定带跑
+        HookChannelPrefs.set(context, HookChannel.PROVIDER)
+        assertEquals(false, HookChannelPrefs.isHookChannelUsable(context, lsposedAlive = true))
     }
 }

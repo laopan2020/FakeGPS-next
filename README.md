@@ -8,9 +8,10 @@
 [![UI](https://img.shields.io/badge/UI-Jetpack_Compose_%C2%B7_Apple_HIG-FF9500.svg?style=flat-square)](https://developer.apple.com/design/human-interface-guidelines/)
 [![Injection](https://img.shields.io/badge/Injection-Root_%2F_No--Root-30B0C7.svg?style=flat-square)](#注入模式-injection-modes)
 [![LSPosed](https://img.shields.io/badge/Hook-LSPosed_System_Server-FF3B30.svg?style=flat-square)](https://github.com/LSPosed/LSPosed)
+[![LSPatch](https://img.shields.io/badge/Hook-LSPatch_No--Root-34C759.svg?style=flat-square)](https://github.com/LSPosed/LSPatch)
 [![License](https://img.shields.io/badge/License-Apache_2.0-5856D6.svg?style=flat-square)](LICENSE)
 
-> **当前版本**：`v2.5.1`（`versionCode = 67`）
+> **当前版本**：`v2.5.2-lspatch.8`（`versionCode = 76`）—— 在 2.5.2 基础上补齐 LSPatch 免 Root 注入。
 >
 > 版本号以 [`app/build.gradle.kts`](app/build.gradle.kts) 的 `versionName` / `versionCode` 为准，`version.json`、`package.json`、本文档与 [CHANGELOG.md](CHANGELOG.md) 与其保持一致。
 
@@ -66,6 +67,26 @@ graph TD
 - **授权命令健壮性**：`appops` 与 `settings put` 分开执行、互不短路，并依次尝试 `appops set` / `cmd appops set` / `appops set --uid` 三种写法。
 - **权限统一裁决**：所有注入入口（地图页、虚拟定位页、路线页、摇杆服务）统一经过 `PermissionCoordinator`，避免各页面重复判定产生行为分歧。
 
+### 三种注入通道：Provider / LSPosed / LSPatch
+
+设置页的「注入通道」是与 Root / 免 Root **正交**的第二维度：它决定 hook 通过哪条路送进目标进程。
+
+| 通道 | 适用场景 | 需要 Root | 生效范围 |
+| :--- | :--- | :--- | :--- |
+| **Provider**（默认） | 兼容性最好，单点 / 路线 / 摇杆都可用 | 否（需在开发者选项勾选本应用） | 系统 `addTestProvider`，会带 mock 标记 |
+| **LSPosed** | 已装 LSPosed，需要系统框架级改写 | 是 | system_server + 作用域应用，可去 mock 标记 |
+| **LSPatch** | 免 Root，只想让被注入的那几个应用生效 | 否 | 目标应用进程内改写，可去 mock 标记 |
+
+**LSPatch 通道**（`v2.5.2-lspatch` 系列新增）的设计要点：
+
+- **逐应用生效**：用 LSPatch 把本模块打进目标应用，改写发生在目标进程内部，不需要 system_server，也不需要 `android:mock_location` 权限。
+- **实时坐标走 ContentProvider**：`HookConfigProvider.getLiveLocation` 逐 tick 下发应用内存里的当前模拟点，路线巡航与悬浮摇杆的移动坐标在免 Root 下同样连续（读取端 120ms 节流）。
+- **优先级**：启用中的分流应用 > 全局 > 真实物理位置。**暂停**分流会回退到全局（而非直接回真机），只有「透传真实位置」才是排除；连续移动类模拟（路线 / 摇杆）可限定到某一条分流，只让该应用跟随。
+- **无系统级残留**：该通道不写 `setprop` / `/data` / `Settings.Global`，也**不注册系统 test provider**——系统级注入会让所有应用一起变，破坏逐应用控制。
+- **访问控制**：`getLiveLocation` 只对可信 uid（本应用 / system / root / shell）或「自身规则覆盖的包名」开放，任意应用读不到你正在伪造到哪里。
+
+> 代价：LSPatch 只能覆盖**被它注入过**的应用，未注入的应用仍读真实定位。目标应用每次升级后需要重新用 LSPatch 打包，这是 LSPatch 的机制。
+
 ### 多应用独立分流路由
 
 - **每个应用一套坐标**：可分别为不同应用指定虚拟位置与航线。例如钉钉在上海、微信在北京，高德地图仍走真实定位。
@@ -116,6 +137,8 @@ graph TD
 
 > **LSPosed 与上面的模式正交**：它是**可选**的系统框架层增强（抗检测、per-app 分流、去除 mock 标记），并非注入的必要条件。Root 模式不开 LSPosed 也能正常注入；开启 LSPosed 后在上述基础上叠加框架层能力。
 
+> **注入通道（Provider / LSPosed / LSPatch）是另一个维度**：设置页可三选一，详见 [三种注入通道](#三种注入通道provider--lsposed--lspatch)。没有 Root 的用户选 **LSPatch**，把模块打进目标应用即可获得逐应用分流、路线与摇杆跟随。
+
 > **为什么 Root 模式仍要「设置模拟位置应用」？** 因为注入走的是 Android 公开的 `LocationManager.addTestProvider` 通道，系统把该通道锁在 `android:mock_location` 应用 op（即开发者选项里的「模拟位置信息应用」）上。Root 的职责是用 `appops` 自动把这个标记点好，因此你不会看到需要手动打开开发者选项。若要在完全不设置该标记的前提下注入，需要自研 `system_server` 层注入引擎，属另一量级工程。
 
 ---
@@ -155,6 +178,19 @@ graph TD
 2. 在 LSPosed 管理器中启用本模块，作用域勾选「系统框架 (Android / android)」；再勾选系统定位服务（`com.android.location.fused` / `com.xiaomi.location.fused` / `com.oplus.location`，按设备实际存在的选）；最后**把你需要覆盖的目标应用也加入 scope**（如微信/华为健康/地图）。只勾系统框架时，OEM fused 链路和目标应用侧分流、Mock 隐藏、步频/计步都可能无效；
 3. 重启设备，或软重启 `system_server` 后生效；
 4. 回到应用设置页，「LSPosed 系统框架」一行应显示 **已接管系统框架**；目标应用是否真正收到坐标/步频，仍取决于它是否在 scope 中。
+
+### 方式四：LSPatch 免 Root 逐应用注入（v2.5.2-lspatch 新增）
+
+1. 安装本 APK，并准备 [LSPatch](https://github.com/LSPosed/LSPatch)；
+2. 打开应用 → 定位页 →「注入通道」→ 选择 **LSPatch**（不需要重启）；
+3. 在「应用分流」里添加要被伪造定位的目标应用：
+   - 不添加任何分流 = 全局模式，对所有被注入的应用生效；
+   - 添加了分流 = 规则内启用的应用优先，未添加的应用仍跟随全局；
+   - 暂停某条分流 = 该应用回退全局；要彻底排除请用「透传真实位置」；
+4. 用 LSPatch 选中目标应用 → 模块列表勾选本应用 → 本地模式打包并安装（会重新签名，注意备份目标应用数据）；
+5. 回到本应用开始单点 / 路线 / 摇杆。路线页与定位页顶部的胶囊可把「路线 / 摇杆」限定到某一条分流，此时只有该应用跟随，其余应用保持自己的规则点或真实位置。
+
+> 目标应用升级后需要重新用 LSPatch 打包；未注入的应用不受影响，继续读真实定位。
 
 ---
 
@@ -254,6 +290,8 @@ A：可以。Root 模式与免 Root 模式都不依赖 LSPosed；LSPosed 是可�
 
 完整的历史演进记录见 [CHANGELOG.md](CHANGELOG.md)。
 
+- **[v2.5.2-lspatch.8]** (2026-12-11)：新增 LSPatch 免 Root 注入通道（`HookChannel.LSPATCH`）与 `getLiveLocation` 实时坐标通道，路线模拟与悬浮摇杆在被注入应用内同样连续跟随；修正优先级为「启用分流 > 全局 > 真实位置」（暂停分流回退全局，透传才是排除）；LSPatch 通道不注册系统 test provider、不写系统级坐标残留；注入通道弹窗套用应用主题；摇杆按范围维护位置，切胶囊不再搬动全局点，手动选点会同步摇杆起点。
+- **[v2.5.0]** (2026-11-24)：Liquid Glass 界面重构、Material 3 迁移、自定义强调色与三段式抽屉。
 - **[v1.5.0]** (2026-09-19)：新增 `PermissionCoordinator` 统一注入前的权限裁决；Root 模式改为以授权命令结果放行，规避 `AppOpsManager` 进程内读取外部 `su` 写入时的缓存延迟导致误弹；授权命令拆分执行，避免 `&&` 短路。
 - **[v1.4.7]** (2026-09-18)：新增「Root 注入模式」开关，把 Root 与免 Root 两条注入路径分离；LSPosed 明确为可选增强层。
 - **[v1.4.8 / v1.4.9]**：已撤回。两版均未解决 Root 模式的权限弹窗问题，Release 与 tag 已一并移除。
