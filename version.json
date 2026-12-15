@@ -4,18 +4,18 @@
   "releaseDate": "2026-12-15",
   "minSdk": 29,
   "releaseNotes": "FakeGPS-next v2.6.0-lspatch.2：全局与每条分流各自拥有独立路线，可以同时开跑，分流仍然优先于全局；修掉左上角胶囊点击时的灰色矩形底色。\n\n【路线按范围独立】\n· 全局通用与每一条分流都有**自己的**路线草稿与运行进度：切换胶囊就切换到对应那条路线的航点、进度与启停按钮。\n· 同一条路线不再被两个范围共用：给微信画的路线和全局路线互不覆盖，切胶囊不会把另一条冲掉。\n· 全局与分流可以**同时**启用模拟：全局路线走系统级通道（setprop / Settings.Global / mock provider），分流路线只写该分流自己的通道，目标应用进程内的 hook 按「分流 > 全局 > 真实位置」取值。\n· 路线的各条控制（暂停 / 继续 / 停止 / 调速 / 拖动进度 / 运行方式）只作用于当前胶囊选中的那一条，其它范围继续跑。\n· 通知栏与胶囊会标出正在运行的范围；从最近任务划掉应用时，正在跑的多条路线会按范围逐个复活。\n\n【修复】\n· 左上角定位胶囊与分流胶囊点击时出现一个半透明灰色矩形：点击涟漪在形状裁剪之前绘制。现在涟漪按胶囊形状裁剪，不再露出方形底色。\n\n【验证】\n· 单元测试 224 项全部通过（新增多范围并行、分范围快照隔离、分流不回落全局等 8 项）；签名 Release 构建通过，签名证书与历史版本一致。",
-  "releaseUrl": "https://github.com/{laopan2020}/FakeGPS-next/releases/tag/v2.6.0-lspatch.2",
-  "downloadUrl": "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
-  "downloadUrlVersioned": "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
+  "releaseUrl": "https://github.com/laopan2020/FakeGPS-next/releases/tag/v2.6.0-lspatch.2",
+  "downloadUrl": "https://github.com/laopan2020/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
+  "downloadUrlVersioned": "https://github.com/laopan2020/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
   "sha256": "29e44e4026747adec933850e5f50af535d948becdfcb0df386cd0d106cb2a5c7",
   "sizeBytes": 4371788,
   "contact": "1498740182@qq.com",
   "homepage": "https://github.com/laopan2020/FakeGPS-next",
   "upstream": "https://github.com/Elysia-SHY/FakeGPS-next",
   "mirrorUrls": [
-    "https://gh-proxy.com/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
-    "https://ghproxy.net/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
-    "https://gh.llkk.cc/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
-    "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk"
+    "https://gh-proxy.com/https://github.com/laopan2020/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
+    "https://ghproxy.net/https://github.com/laopan2020/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
+    "https://gh.llkk.cc/https://github.com/laopan2020/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
+    "https://github.com/laopan2020/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk"
   ]
 }
