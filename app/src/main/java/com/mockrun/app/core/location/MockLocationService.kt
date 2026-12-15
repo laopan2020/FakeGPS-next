@@ -4,7 +4,6 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.location.Location
 import android.location.LocationManager
 import android.os.*
 import androidx.core.app.NotificationCompat
@@ -21,6 +20,7 @@ import com.mockrun.app.util.logFailure
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import kotlin.math.abs
 
@@ -31,6 +31,16 @@ import kotlin.math.abs
  * 1. User must have set this app as the "Mock location app" in Developer Options.
  * 2. Manifest must declare FOREGROUND_SERVICE and FOREGROUND_SERVICE_LOCATION (Android 14+).
  * 3. Holds a PARTIAL_WAKE_LOCK to prevent CPU sleep during background simulation.
+ *
+ * ## 多范围并行
+ *
+ * 每条路线都属于一个「生效范围」：全局（[SimulationScope.GLOBAL]）或某一条应用分流
+ * （`包名_用户id`）。同一个服务里可以同时跑多条路线 —— 每个范围一个独立循环、独立进度、
+ * 独立启停/暂停/调速，互不影响；只有**同一个范围**内的再次启动会替换掉原来那条。
+ *
+ * 坐标发布也按范围分流：全局路线写系统级通道（setprop / Settings.Global / 系统 mock provider），
+ * 分流路线只写该分流自己的通道，由目标应用进程内的 hook 读取 —— 这样分流的优先级天然高于全局，
+ * 又不会把别的应用一起带走。
  */
 @AndroidEntryPoint
 class MockLocationService : Service() {
@@ -66,6 +76,14 @@ class MockLocationService : Service() {
         const val EXTRA_SEEK_DISTANCE_M = "extra_seek_distance_m"
         /** 本次模拟的分流范围：null = 全局通用；非空 = `包名_用户id`，只让这条分流跟随。 */
         const val EXTRA_TARGET_KEY = "extra_target_key"
+        /**
+         * 停止/暂停等控制动作的**范围**：null = 全局范围，非空 = 该分流。
+         *
+         * 与 [EXTRA_TARGET_KEY] 分开命名，是因为 [EXTRA_TARGET_KEY] 在 [ACTION_START] 里是
+         * 「这条路线给谁走」，而在 [ACTION_STOP] 里是「停哪个范围」—— 语义不同，不能混用，
+         * 否则「停全局」会被理解成「把全局路线改成给某条分流」。
+         */
+        const val EXTRA_SCOPE = "extra_scope"
 
         const val PROVIDER_NAME = LocationManager.GPS_PROVIDER
 
@@ -75,7 +93,10 @@ class MockLocationService : Service() {
         private const val KEY_IS_POINT_MOCK_ACTIVE = "key_is_point_mock_active"
         private const val KEY_SAVED_LAT = "key_saved_lat"
         private const val KEY_SAVED_LON = "key_saved_lon"
-        private const val KEY_IS_SIMULATION_ACTIVE = "key_is_sim_active"
+        /** 多范围路线快照（JSON 数组，见 [PersistedRun]）。 */
+        private const val KEY_RUNS_JSON = "key_runs_json"
+        /** 旧版单路线快照键，只用于把升级前的残留读出来一次。 */
+        private const val KEY_IS_SIMULATION_ACTIVE_LEGACY = "key_is_sim_active"
         private const val KEY_SIM_SPEED = "key_sim_speed"
         private const val KEY_SIM_PROGRESS = "key_sim_progress"
         private const val KEY_SIM_DISTANCE_M = "key_sim_distance_m"
@@ -91,25 +112,41 @@ class MockLocationService : Service() {
 
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.Default + serviceJob)
-    private var simulationJob: Job? = null
     private var pointMockJob: Job? = null
 
     private lateinit var locationManager: LocationManager
     private lateinit var mockEngine: MockLocationEngine
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private var currentRoute: Route? = null
-    private var currentSpeedKmh: Float = 8f
-    private var currentProgress: Float = 0f
-    /** 绝对续跑位置（米，跨轮累计）。changeSpeed / seek / 复活全部按它续跑。 */
-    private var currentDistanceMeters: Double = 0.0
-    private var currentMode: RouteMode = RouteMode.ONE_WAY
-    private var currentSessionId: Long = 0L
-    private var userStopped: Boolean = false
+    /**
+     * 一条路线运行的完整状态。
+     *
+     * 字段是 @Volatile 而不是不可变：服务的主线程（Intent 处理）要改速度/模式/续跑距离，
+     * 模拟循环在 Dispatchers.Default 上读，跨线程可见性必须显式保证。
+     */
+    private class RouteRun(
+        val scope: String,
+        @Volatile var sessionId: Long,
+        @Volatile var route: Route,
+        @Volatile var speedKmh: Float,
+        @Volatile var mode: RouteMode,
+        @Volatile var distanceMeters: Double,
+        @Volatile var progress: Float = 0f,
+        @Volatile var job: Job? = null
+    ) {
+        @Volatile var lastNotifyAt: Long = 0L
+        @Volatile var lastNotifiedPercent: Float = -1f
+    }
 
-    // 通知节流：循环模式永不结束，每秒 notify 会整夜点亮息屏并耗电
-    private var lastNotifyAt: Long = 0L
-    private var lastNotifiedPercent: Float = -1f
+    /** key = 范围（[SimulationScope.GLOBAL] 或规则键）。每个范围最多一条路线。 */
+    private val runs = ConcurrentHashMap<String, RouteRun>()
+    private var sessionCounter: Long = 0L
+
+    /** 单点驻留任务是否在跑（与路线运行分开计数，避免互相取消）。 */
+    @Volatile private var pointMockRunning = false
+    @Volatile private var pointMockSession: Long = 0L
+
+    private var lastNotifySummary: String = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -146,64 +183,60 @@ class MockLocationService : Service() {
 
         when (action) {
             ACTION_START -> {
-                val route = stateRepo.pendingRoute ?: run {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        runCatching { intent.getSerializableExtra(EXTRA_ROUTE, Route::class.java) }.logFailure(TAG, "read EXTRA_ROUTE (T+)").getOrNull()
-                    } else {
-                        @Suppress("DEPRECATION")
-                        runCatching { intent.getSerializableExtra(EXTRA_ROUTE) as? Route }.logFailure(TAG, "read EXTRA_ROUTE (legacy)").getOrNull()
-                    }
-                }
+                val route = stateRepo.pendingRoute ?: readRouteExtra(intent)
                 val speed = intent.getFloatExtra(EXTRA_SPEED, 8f)
+                val scope = SimulationScope.of(intent.getStringExtra(EXTRA_TARGET_KEY))
                 if (route != null) {
-                    val notif = buildNotification("正在模拟: ${route.name} (${speed} km/h)")
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
-                    } else {
-                        startForeground(NOTIFICATION_ID, notif)
-                    }
-                    startSimulation(route, speed, 0.0, modeOf(intent, route), intent.getStringExtra(EXTRA_TARGET_KEY))
+                    foreground("正在模拟: ${route.name} (${speed} km/h)")
+                    startSimulation(route, speed, 0.0, modeOf(intent, route), scope)
                 }
             }
-            ACTION_PAUSE -> pauseSimulation()
-            ACTION_RESUME -> resumeSimulation()
-            ACTION_STOP -> stopSimulation()
+            ACTION_PAUSE -> pauseRun(controlScope(intent))
+            ACTION_RESUME -> resumeRun(controlScope(intent))
+            ACTION_STOP -> if (intent.hasExtra(EXTRA_SCOPE)) stopRun(controlScope(intent)) else stopAllRuns()
             ACTION_SET_SPEED -> {
-                val speed = intent.getFloatExtra(EXTRA_SPEED, currentSpeedKmh)
-                changeSpeed(speed)
+                val scope = controlScope(intent)
+                changeSpeed(scope, intent.getFloatExtra(EXTRA_SPEED, runs[scope]?.speedKmh ?: 8f))
             }
-            ACTION_SET_MODE -> {
-                val mode = RouteMode.fromName(intent.getStringExtra(EXTRA_ROUTE_MODE))
-                setRouteMode(mode)
-            }
+            ACTION_SET_MODE -> setRouteMode(controlScope(intent), RouteMode.fromName(intent.getStringExtra(EXTRA_ROUTE_MODE)))
             ACTION_SEEK_DISTANCE -> {
-                val distance = intent.getDoubleExtra(EXTRA_SEEK_DISTANCE_M, currentDistanceMeters)
-                seekToDistance(distance)
+                val scope = controlScope(intent)
+                seekToDistance(scope, intent.getDoubleExtra(EXTRA_SEEK_DISTANCE_M, 0.0))
             }
             ACTION_SEEK -> {
                 // 旧接口：进度 0..1，折算成距离后统一走距离续跑
-                val progress = intent.getFloatExtra(EXTRA_SEEK_PROGRESS, 0f)
-                seekToDistance(progressToDistance(progress))
+                val scope = controlScope(intent)
+                seekToDistance(scope, progressToDistance(scope, intent.getFloatExtra(EXTRA_SEEK_PROGRESS, 0f)))
             }
-            ACTION_START_POINT_MOCK -> {
-                val lat = intent.getDoubleExtra(EXTRA_LATITUDE, 39.9042)
-                val lon = intent.getDoubleExtra(EXTRA_LONGITUDE, 116.4074)
-                startPointMock(lat, lon)
-            }
+            ACTION_START_POINT_MOCK -> startPointMock(
+                intent.getDoubleExtra(EXTRA_LATITUDE, 39.9042),
+                intent.getDoubleExtra(EXTRA_LONGITUDE, 116.4074)
+            )
             ACTION_SET_TARGET_KEY -> {
-                // 路线/摇杆已在跑时，切换「全局通用 ↔ 某条分流」立即生效：
-                // 只改发布范围，不动当前进度与速度。
+                // 兼容旧调用：只改全局通道的移动范围标记，不动任何一条已开跑的路线。
                 com.mockrun.app.hook.HookStateBridge.setMovingSimulation(
-                    moving = true,
+                    moving = runs.containsKey(SimulationScope.GLOBAL) || stateRepo.isJoystickActive.value,
                     targetKey = intent.getStringExtra(EXTRA_TARGET_KEY)
                 )
             }
-            ACTION_STOP_POINT_MOCK -> {
-                stopPointMock()
-            }
+            ACTION_STOP_POINT_MOCK -> stopPointMock()
         }
         return START_STICKY
     }
+
+    /** 控制类动作（暂停/继续/停止/调速/拖动）的范围：缺省 = 全局。 */
+    private fun controlScope(intent: Intent): String =
+        SimulationScope.of(intent.getStringExtra(EXTRA_SCOPE))
+
+    private fun readRouteExtra(intent: Intent): Route? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { intent.getSerializableExtra(EXTRA_ROUTE, Route::class.java) }
+                .logFailure(TAG, "read EXTRA_ROUTE (T+)").getOrNull()
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { intent.getSerializableExtra(EXTRA_ROUTE) as? Route }
+                .logFailure(TAG, "read EXTRA_ROUTE (legacy)").getOrNull()
+        }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
@@ -212,16 +245,15 @@ class MockLocationService : Service() {
         // 只有当前没有活动模拟时，才按“用户结束”清理。
         val sp = getSharedPreferences(PREFS_MOCK_SERVICE, Context.MODE_PRIVATE)
         val wasActive = pointMockJob?.isActive == true ||
-            simulationJob?.isActive == true ||
+            runs.isNotEmpty() ||
             sp.getBoolean(KEY_IS_POINT_MOCK_ACTIVE, false) ||
-            sp.getBoolean(KEY_IS_SIMULATION_ACTIVE, false)
+            sp.getString(KEY_RUNS_JSON, null).isNullOrEmpty().not()
         if (wasActive) {
             Diag.i(TAG, "task removed while mock active — keep foreground service")
             return
         }
-        userStopped = true
         Diag.i(TAG, "task removed by user — stopping mock and clearing hook state")
-        runCatching { stopSimulation() }.logFailure(TAG, "stopSimulation on task removal")
+        runCatching { stopAllRuns() }.logFailure(TAG, "stopAllRuns on task removal")
         runCatching { stopPointMock() }.logFailure(TAG, "stopPointMock on task removal")
         if (!stateRepo.isJoystickActive.value) {
             runCatching { com.mockrun.app.hook.HookStateBridge.update(this, false) }
@@ -231,6 +263,11 @@ class MockLocationService : Service() {
         runCatching { stopSelf() }.logFailure(TAG, "stopSelf on task removal")
     }
 
+    /**
+     * 复活（START_STICKY）时恢复快照：单点优先，其次按范围恢复每一条路线。
+     *
+     * 旧版本只存一条路线（无范围），读取时按全局范围处理 —— 升级后第一次被杀重启不会丢模拟。
+     */
     private fun restorePersistedState() {
         val sp = getSharedPreferences(PREFS_MOCK_SERVICE, Context.MODE_PRIVATE)
         val isPointActive = sp.getBoolean(KEY_IS_POINT_MOCK_ACTIVE, false)
@@ -239,39 +276,47 @@ class MockLocationService : Service() {
             val lonBits = sp.getLong(KEY_SAVED_LON, java.lang.Double.doubleToRawLongBits(116.4074))
             val lat = java.lang.Double.longBitsToDouble(latBits)
             val lon = java.lang.Double.longBitsToDouble(lonBits)
-            Diag.i(TAG, "Resurrected: successfully restoring point mock $lat, $lon")
+            Diag.i(TAG, "Resurrected: restoring point mock $lat, $lon")
             startPointMock(lat, lon)
             return
         }
 
-        val isSimActive = sp.getBoolean(KEY_IS_SIMULATION_ACTIVE, false)
-        if (isSimActive) {
+        val persisted = readPersistedRuns(sp)
+        if (persisted.isNotEmpty()) {
+            Diag.i(TAG, "Resurrected: restoring ${persisted.size} route run(s)")
+            persisted.forEach { run ->
+                runShepherd(
+                    scope = run.scope,
+                    route = run.route,
+                    speed = run.speedKmh,
+                    startDistanceMeters = run.distanceMeters,
+                    mode = run.mode
+                )
+            }
+            return
+        }
+
+        // 旧版快照：单条路线，没有范围字段
+        if (sp.getBoolean(KEY_IS_SIMULATION_ACTIVE_LEGACY, false)) {
             val routeB64 = sp.getString(KEY_SAVED_ROUTE_B64, null)
-            val savedRoute = routeB64?.let { deserializeRoute(it) } ?: currentRoute
+            val savedRoute = routeB64?.let { deserializeRoute(it) }
             if (savedRoute != null) {
-                val speed = sp.getFloat(KEY_SIM_SPEED, currentSpeedKmh)
+                val speed = sp.getFloat(KEY_SIM_SPEED, 8f)
                 val mode = RouteMode.fromName(sp.getString(KEY_SIM_MODE, savedRoute.mode.name))
-                // 新格式按米续跑；只有旧版本写入的库才退回百分比折算（读一次就删，避免语义串台）
                 val legacyProgress = if (sp.contains(KEY_SIM_PROGRESS)) {
-                    sp.getFloat(KEY_SIM_PROGRESS, 0f).also {
-                        sp.edit().remove(KEY_SIM_PROGRESS).apply()
-                    }
-                } else {
-                    null
-                }
+                    sp.getFloat(KEY_SIM_PROGRESS, 0f).also { sp.edit().remove(KEY_SIM_PROGRESS).apply() }
+                } else null
                 val distance = if (sp.contains(KEY_SIM_DISTANCE_M)) {
                     sp.getFloat(KEY_SIM_DISTANCE_M, 0f).toDouble()
                 } else {
                     savedRoute.totalDistanceMeters * (legacyProgress ?: 0f)
                 }
-                Diag.i(TAG, "Resurrected: restoring simulation at ${distance.toInt()} m, mode=$mode")
-                startSimulation(savedRoute.copy(mode = mode), speed, distance, mode)
+                Diag.i(TAG, "Resurrected: restoring legacy route at ${distance.toInt()} m, mode=$mode")
+                runShepherd(SimulationScope.GLOBAL, savedRoute.copy(mode = mode), speed, distance, mode)
             } else {
-                // 旧 Java 快照无法跨隐式 UID 读取；失败必须收尾，不能 sticky 空转并持有 WakeLock。
                 Diag.w(TAG, "路线快照不可恢复，清理模拟状态并停止空服务")
-                userStopped = true
-                saveSimulationState(active = false)
-                stateRepo.onStopped()
+                saveRunsSnapshot()
+                stateRepo.onAllStopped()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -289,36 +334,59 @@ class MockLocationService : Service() {
         }
     }
 
-    private fun saveSimulationState(
-        active: Boolean,
-        route: Route? = null,
-        speed: Float = 8f,
-        distanceMeters: Double = 0.0,
-        mode: RouteMode = RouteMode.ONE_WAY
-    ) {
-        getSharedPreferences(PREFS_MOCK_SERVICE, Context.MODE_PRIVATE).edit().apply {
-            putBoolean(KEY_IS_SIMULATION_ACTIVE, active)
-            if (active) {
-                putFloat(KEY_SIM_SPEED, speed)
-                putFloat(KEY_SIM_DISTANCE_M, distanceMeters.toFloat())
-                putString(KEY_SIM_MODE, mode.name)
-                route?.let { putString(KEY_SAVED_ROUTE_B64, serializeRoute(it)) }
-            } else {
-                remove(KEY_SAVED_ROUTE_B64)
-                remove(KEY_SIM_DISTANCE_M)
-                remove(KEY_SIM_MODE)
-            }
-            apply()
+    /** 落盘快照用的纯数据（Gson 友好）。 */
+    private data class PersistedRun(
+        val scope: String,
+        val routeSnapshot: String,
+        val speedKmh: Float,
+        val distanceMeters: Double,
+        val mode: String
+    )
+
+    private fun readPersistedRuns(sp: android.content.SharedPreferences): List<PersistedRouteRun> {
+        val json = sp.getString(KEY_RUNS_JSON, null) ?: return emptyList()
+        val parsed = runCatching {
+            Gson().fromJson(json, Array<PersistedRun>::class.java)?.toList().orEmpty()
+        }.logFailure(TAG, "read persisted runs").getOrDefault(emptyList())
+        return parsed.mapNotNull { run ->
+            val route = deserializeRoute(run.routeSnapshot) ?: return@mapNotNull null
+            val mode = RouteMode.fromName(run.mode)
+            PersistedRouteRun(
+                scope = run.scope,
+                route = route.copy(mode = mode),
+                speedKmh = run.speedKmh,
+                distanceMeters = run.distanceMeters,
+                mode = mode
+            )
         }
     }
 
-    private fun saveSimulationProgress(distanceMeters: Double, speed: Float, progressPercent: Float) {
-        getSharedPreferences(PREFS_MOCK_SERVICE, Context.MODE_PRIVATE).edit().apply {
-            putFloat(KEY_SIM_DISTANCE_M, distanceMeters.toFloat())
-            putFloat(KEY_SIM_PROGRESS, progressPercent)   // 仅用于 UI 恢复显示，不再参与续跑
-            putFloat(KEY_SIM_SPEED, speed)
-            apply()
+    private data class PersistedRouteRun(
+        val scope: String,
+        val route: Route,
+        val speedKmh: Float,
+        val distanceMeters: Double,
+        val mode: RouteMode
+    )
+
+    private fun saveRunsSnapshot() {
+        val snapshot = runs.values.map { run ->
+            PersistedRun(
+                scope = run.scope,
+                routeSnapshot = serializeRoute(run.route),
+                speedKmh = run.speedKmh,
+                distanceMeters = run.distanceMeters,
+                mode = run.mode.name
+            )
         }
+        val editor = getSharedPreferences(PREFS_MOCK_SERVICE, Context.MODE_PRIVATE).edit()
+        if (snapshot.isEmpty()) {
+            editor.remove(KEY_RUNS_JSON)
+        } else {
+            editor.putString(KEY_RUNS_JSON, Gson().toJson(snapshot))
+        }
+        editor.remove(KEY_IS_SIMULATION_ACTIVE_LEGACY)
+        editor.apply()
     }
 
     /**
@@ -345,54 +413,66 @@ class MockLocationService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
-        simulationJob?.cancel()
+        runs.values.forEach { it.job?.cancel() }
+        runs.clear()
         pointMockJob?.cancel()
         serviceJob.cancel()
-        if (userStopped) {
-            savePointMockState(active = false)
-            saveSimulationState(active = false)
-        }
+        saveRunsSnapshot()
+        savePointMockState(active = false)
         if (!stateRepo.isJoystickActive.value) {
             mockEngine.unregister()
             MockLocationEngine.forceCleanAllTestProviders(this)
         }
         releaseWakeLock()
-        stateRepo.setPointMock(false)
-        stateRepo.onStopped()
-        // 摇杆正在跑时绝不能清移动范围：stopPointMock → stopSelf → onDestroy 是异步的，
-        // 晚到的这次清理会把用户刚点的分流胶囊覆盖回「全局」，表现就是
-        // 「选了分流摇杆，动的却是全局；再点回分流也不生效」。
+        stateRepo.clearAllScopedRuns()
         if (!stateRepo.isJoystickActive.value) {
             com.mockrun.app.hook.HookStateBridge.setMovingSimulation(false, null)
             com.mockrun.app.hook.HookStateBridge.update(this, false)
+            com.mockrun.app.hook.HookStateBridge.clearAllScopeFeeds()
             CoordinateConverter.flushRealLocation(this)
         }
     }
 
     // ---- Simulation Control ----
 
+    private fun nextSession(): Long = ++sessionCounter
+
+    /**
+     * 启动/替换某个范围的路线。
+     *
+     * 同范围再次启动 = 换路线（旧循环取消）；其它范围正在跑的路线**不受影响**，
+     * 这正是「全局与分流各跑各的路线」的实现点。
+     */
     private fun startSimulation(
         route: Route,
         speedKmh: Float,
         startDistanceMeters: Double,
         mode: RouteMode = route.mode,
-        targetKey: String? = null
+        scope: String = SimulationScope.GLOBAL
     ) {
-        userStopped = false
-        val sessionId = ++currentSessionId
+        val key = SimulationScope.of(scope)
 
-        // Mutual exclusion: cancel point mock
-        pointMockJob?.cancel()
-        savePointMockState(active = false)
-        stateRepo.setPointMock(false)
+        // 同范围替换：先停掉这个范围原来的循环
+        runs[key]?.job?.cancel()
+
+        // 全局范围与单点/摇杆互斥（它们写的是同一条全局通道）；分流范围互不影响。
+        if (key == SimulationScope.GLOBAL) {
+            pointMockJob?.cancel()
+            pointMockRunning = false
+            savePointMockState(active = false)
+            stateRepo.setPointMock(false)
+        }
 
         val simRoute = route.copy(mode = mode)
-        currentRoute = simRoute
-        currentSpeedKmh = speedKmh
-        currentMode = mode
-        currentDistanceMeters = startDistanceMeters.coerceAtLeast(0.0)
-        lastNotifyAt = 0L
-        lastNotifiedPercent = -1f
+        val run = RouteRun(
+            scope = key,
+            sessionId = nextSession(),
+            route = simRoute,
+            speedKmh = speedKmh,
+            mode = mode,
+            distanceMeters = startDistanceMeters.coerceAtLeast(0.0)
+        )
+        runs[key] = run
 
         // LSP 只能改写系统实际上报的点；室内/无 GNSS fix 时没有可改写事件。
         // 启动时先探测是否有真实定位，没有就强制 Provider 兜底，避免“LSP 已激活但完全没效果”。
@@ -402,15 +482,26 @@ class MockLocationService : Service() {
 
         // 先发布 active 配置，再决定是否注册 test provider：
         // 冷启动时 register() 读到的 isHookActive 必须已经是 true，否则会先给系统打上 mock 标记。
-        // targetKey 决定这条路线给谁走：null = 全局通用，非空 = 只有该分流应用跟随。
-        com.mockrun.app.hook.HookStateBridge.setMovingSimulation(true, targetKey)
         simRoute.waypoints.firstOrNull()?.let { start ->
             com.mockrun.app.hook.HookStateBridge.update(
-                this, true, start.latitude, start.longitude,
-                alt = 20.0, spd = speedKmh
+                context = this,
+                active = true,
+                lat = start.latitude,
+                lon = start.longitude,
+                alt = 20.0,
+                bear = 0f,
+                spd = speedKmh,
+                scope = key,
+                moving = true
             )
         }
-        if (!mockEngine.isRegistered() &&
+        if (key == SimulationScope.GLOBAL) {
+            com.mockrun.app.hook.HookStateBridge.setMovingSimulation(true, null)
+        }
+
+        // 只有全局路线才需要系统 mock provider；分流路线由目标进程内的 hook 读取，
+        // 注册系统 provider 反而会把整台设备的定位一起改掉（破坏分流语义）。
+        if (key == SimulationScope.GLOBAL && !mockEngine.isRegistered() &&
             !mockEngine.register(forceProvider = !hasHardwareFix && !HookChannelPrefs.isLspatch(this))
         ) {
             // LSPatch：Provider 注册失败不影响目标应用（改写发生在目标进程内），
@@ -418,173 +509,249 @@ class MockLocationService : Service() {
             if (HookChannelPrefs.isLspatch(this) && com.mockrun.app.hook.HookStateBridge.isHookActive) {
                 Diag.w(TAG, "LSPatch: test provider unavailable — continue with in-target hook only")
             } else {
+                com.mockrun.app.hook.HookStateBridge.clearScopeFeed(key)
                 com.mockrun.app.hook.HookStateBridge.update(this, false)
-                com.mockrun.app.hook.HookStateBridge.setMovingSimulation(false, null)
+                runs.remove(key)
+                stateRepo.onScopedStopped(key)
                 stateRepo.onError("权限不足：请在手机【开发者选项】中将 Fake GPS 设为「模拟位置信息应用」")
-                stopSelf()
+                stopSelfIfIdle()
                 return
             }
         }
 
-        saveSimulationState(
-            active = true, route = simRoute, speed = speedKmh,
-            distanceMeters = currentDistanceMeters, mode = mode
-        )
-        stateRepo.onSimulationStarted(simRoute, speedKmh)
-
-        launchSimulationLoop(sessionId, simRoute, speedKmh, currentDistanceMeters, mode)
+        saveRunsSnapshot()
+        stateRepo.onScopedStarted(key, simRoute, speedKmh)
+        updateNotification(runNotificationText())
+        launchSimulationLoop(run)
     }
 
-    private fun launchSimulationLoop(
-        sessionId: Long,
+    /** 复活路径：直接按快照续跑，不重新走权限协商（进程被系统杀掉时权限必然还在）。 */
+    private fun runShepherd(
+        scope: String,
         route: Route,
-        speedKmh: Float,
+        speed: Float,
         startDistanceMeters: Double,
         mode: RouteMode
     ) {
-        simulationJob?.cancel()
-        simulationJob = serviceScope.launch {
-            var completed = false
-            simulator.simulateRoute(route, speedKmh, startDistanceMeters, mode).collectLatest { point ->
-                if (sessionId != currentSessionId || !isActive) return@collectLatest
-                injectLocation(point)
-                currentProgress = point.progressPercent
-                currentDistanceMeters = point.distanceTraveled
-                stateRepo.onLocationUpdate(point)
-                val dynamicSpeedKmh = point.speed * 3.6f
-                sensorEngine.updateTick(dynamicSpeedKmh, 1.0f)
-                saveSimulationProgress(
-                    distanceMeters = point.distanceTraveled,
-                    speed = currentSpeedKmh,
-                    progressPercent = point.progressPercent
-                )
-                if (shouldRefreshNotification(point.progressPercent)) {
-                    updateNotification(notificationText(mode, point))
-                }
+        val key = SimulationScope.of(scope)
+        val run = RouteRun(
+            scope = key,
+            sessionId = nextSession(),
+            route = route.copy(mode = mode),
+            speedKmh = speed,
+            mode = mode,
+            distanceMeters = startDistanceMeters.coerceAtLeast(0.0)
+        )
+        runs[key] = run
+        com.mockrun.app.hook.HookStateBridge.update(
+            context = this,
+            active = true,
+            lat = route.waypoints.firstOrNull()?.latitude ?: 0.0,
+            lon = route.waypoints.firstOrNull()?.longitude ?: 0.0,
+            alt = 20.0,
+            bear = 0f,
+            spd = speed,
+            scope = key,
+            moving = true
+        )
+        if (key == SimulationScope.GLOBAL) {
+            com.mockrun.app.hook.HookStateBridge.setMovingSimulation(true, null)
+        }
+        stateRepo.onScopedStarted(key, route, speed)
+        launchSimulationLoop(run)
+    }
 
-                if (point.isCompleted) {
-                    completed = true
-                    userStopped = true
-                    saveSimulationState(active = false)
-                    sensorEngine.updateTick(0f, 0f)
-                    stateRepo.onSimulationCompleted()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+    private fun launchSimulationLoop(run: RouteRun) {
+        run.job?.cancel()
+        run.job = serviceScope.launch {
+            var completed = false
+            val scope = run.scope
+            val startedSession = run.sessionId
+            simulator.simulateRoute(run.route, run.speedKmh, run.distanceMeters, run.mode)
+                .collectLatest { point ->
+                    val current = runs[scope]
+                    if (current !== run || run.sessionId != startedSession || !isActive) return@collectLatest
+                    injectLocation(point, scope)
+                    run.progress = point.progressPercent
+                    run.distanceMeters = point.distanceTraveled
+                    stateRepo.onScopedLocation(scope, point)
+                    if (scope == SimulationScope.GLOBAL) {
+                        val dynamicSpeedKmh = point.speed * 3.6f
+                        sensorEngine.updateTick(dynamicSpeedKmh, 1.0f)
+                    }
+                    if (shouldRefreshNotification(run, point.progressPercent)) {
+                        updateNotification(runNotificationText())
+                        saveRunsSnapshot()
+                    }
+
+                    if (point.isCompleted) {
+                        completed = true
+                        stateRepo.onScopedCompleted(scope)
+                        com.mockrun.app.hook.HookStateBridge.clearScopeFeed(scope)
+                        runs.remove(scope, run)
+                        saveRunsSnapshot()
+                        updateNotification(runNotificationText())
+                        stopSelfIfIdle()
+                    }
                 }
-            }
             // 兜底：flow 正常结束却没发 isCompleted（路线不足两点、路线被删、ADB 推了空路线），
             // 不收拾的话前台服务与 24h WakeLock 会一直挂着。
-            if (!completed && !userStopped && sessionId == currentSessionId) {
-                Diag.w(TAG, "simulateRoute 已结束但没收到 isCompleted，主动收尾")
-                stopSimulation()
+            if (!completed && runs[scope] === run && run.sessionId == startedSession) {
+                Diag.w(TAG, "simulateRoute 已结束但没收到 isCompleted，主动收尾 scope=$scope")
+                stopRun(scope)
             }
         }
     }
 
     /** 通知节流：循环模式永不结束，每秒 notify 会整夜点亮息屏。 */
-    private fun shouldRefreshNotification(progressPercent: Float): Boolean {
+    private fun shouldRefreshNotification(run: RouteRun, progressPercent: Float): Boolean {
         val now = SystemClock.elapsedRealtime()
-        val percentJumped = abs(progressPercent - lastNotifiedPercent) >= 0.01f
-        if (now - lastNotifyAt >= 5_000L && (percentJumped || lastNotifiedPercent < 0f)) {
-            lastNotifyAt = now
-            lastNotifiedPercent = progressPercent
+        val percentJumped = abs(progressPercent - run.lastNotifiedPercent) >= 0.01f
+        if (now - run.lastNotifyAt >= 5_000L && (percentJumped || run.lastNotifiedPercent < 0f)) {
+            run.lastNotifyAt = now
+            run.lastNotifiedPercent = progressPercent
             return true
         }
         return false
     }
 
-    private fun notificationText(mode: RouteMode, point: SimulatedPoint): String {
-        val km = point.distanceTraveled / 1000.0
-        return if (mode == RouteMode.ONE_WAY) {
-            "进度: ${(point.progressPercent * 100).toInt()}% | ${km.format(2)} km"
-        } else {
-            val speed = point.speed * 3.6f
-            "第 ${point.lapIndex + 1} 轮 · 累计 ${km.format(2)} km · ${speed.toDouble().format(1)} km/h"
+    /** 通知文案：一条路线时给进度，多条时给范围数量（逐条进度放不下）。 */
+    private fun runNotificationText(): String {
+        val active = runs.values.toList()
+        return when {
+            active.isEmpty() -> if (pointMockRunning) "单点虚拟定位生效中" else "Fake GPS 模拟服务已就绪"
+            active.size == 1 -> {
+                val run = active.first()
+                val scopeLabel = if (run.scope == SimulationScope.GLOBAL) "全局" else "分流 ${run.scope}"
+                "$scopeLabel · 进度 ${(run.progress * 100).toInt()}% · ${(run.distanceMeters / 1000.0).format(2)} km"
+            }
+            else -> "路线模拟中：${active.size} 条（全局 + 分流各自独立运行）"
         }
     }
 
-    private fun pauseSimulation() {
-        currentSessionId++
-        simulationJob?.cancel()
-        sensorEngine.updateTick(0f, 0f)
-        stateRepo.onPaused(currentProgress)
-        updateNotification("模拟已暂停 (进度: ${(currentProgress * 100).toInt()}%)")
+    private fun pauseRun(scope: String) {
+        val key = SimulationScope.of(scope)
+        val run = runs[key] ?: return
+        run.sessionId = nextSession()
+        run.job?.cancel()
+        run.job = null
+        stateRepo.onScopedPaused(key, run.progress)
+        if (key == SimulationScope.GLOBAL) sensorEngine.updateTick(0f, 0f)
+        updateNotification(runNotificationText())
     }
 
-    private fun resumeSimulation() {
-        val route = currentRoute ?: return
-        val sessionId = ++currentSessionId
-        stateRepo.onSimulationStarted(route, currentSpeedKmh)
-        launchSimulationLoop(sessionId, route, currentSpeedKmh, currentDistanceMeters, currentMode)
+    private fun pauseAllRuns() {
+        runs.keys.toList().forEach { pauseRun(it) }
     }
 
-    private fun stopSimulation() {
-        userStopped = true
-        currentSessionId++
-        simulationJob?.cancel()
-        sensorEngine.updateTick(0f, 0f)
-        saveSimulationState(active = false)
-        if (!stateRepo.isJoystickActive.value) {
-            mockEngine.unregister()
-            MockLocationEngine.forceCleanAllTestProviders(this)
+    private fun resumeRun(scope: String) {
+        val key = SimulationScope.of(scope)
+        val run = runs[key] ?: return
+        run.sessionId = nextSession()
+        stateRepo.onScopedResumed(key)
+        launchSimulationLoop(run)
+        updateNotification(runNotificationText())
+    }
+
+    private fun stopRun(scope: String) {
+        val key = SimulationScope.of(scope)
+        val run = runs.remove(key) ?: return
+        run.job?.cancel()
+        run.job = null
+        com.mockrun.app.hook.HookStateBridge.clearScopeFeed(key)
+        if (key == SimulationScope.GLOBAL) {
+            sensorEngine.updateTick(0f, 0f)
+            if (!stateRepo.isJoystickActive.value) {
+                com.mockrun.app.hook.HookStateBridge.setMovingSimulation(false, null)
+                com.mockrun.app.hook.HookStateBridge.update(this, false)
+                CoordinateConverter.flushRealLocation(this)
+            }
         }
-        stateRepo.onStopped()
-        if (!stateRepo.isJoystickActive.value) {
-            com.mockrun.app.hook.HookStateBridge.setMovingSimulation(false, null)
-            com.mockrun.app.hook.HookStateBridge.update(this, false)
-            CoordinateConverter.flushRealLocation(this)
+        stateRepo.onScopedStopped(key)
+        saveRunsSnapshot()
+        updateNotification(runNotificationText())
+        stopSelfIfIdle()
+    }
+
+    private fun stopAllRuns() {
+        val keys = runs.keys.toList()
+        keys.forEach { stopRun(it) }
+        if (keys.isEmpty()) {
+            stateRepo.onAllStopped()
+            if (!stateRepo.isJoystickActive.value) {
+                com.mockrun.app.hook.HookStateBridge.setMovingSimulation(false, null)
+                com.mockrun.app.hook.HookStateBridge.update(this, false)
+            }
+            saveRunsSnapshot()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
         }
+    }
+
+    /** 没有路线、没有单点、没有摇杆时收掉前台服务，避免空转持有 WakeLock。 */
+    private fun stopSelfIfIdle() {
+        if (runs.isNotEmpty()) return
+        if (pointMockJob?.isActive == true) return
+        if (stateRepo.isJoystickActive.value) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        mockEngine.unregister()
+        MockLocationEngine.forceCleanAllTestProviders(this)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun changeSpeed(newSpeedKmh: Float) {
-        currentSpeedKmh = newSpeedKmh
-        stateRepo.setSpeed(newSpeedKmh)
-        val route = currentRoute ?: return
-        val sessionId = ++currentSessionId
-        launchSimulationLoop(sessionId, route, newSpeedKmh, currentDistanceMeters, currentMode)
+    private fun changeSpeed(scope: String, newSpeedKmh: Float) {
+        val key = SimulationScope.of(scope)
+        val run = runs[key] ?: return
+        run.speedKmh = newSpeedKmh
+        stateRepo.setScopedSpeed(key, newSpeedKmh)
+        if (run.job?.isActive == true) {
+            run.sessionId = nextSession()
+            launchSimulationLoop(run)
+        }
     }
 
     /** 按绝对距离续跑；进度条与旧广播都折算到米之后走这里。 */
-    private fun seekToDistance(distanceMeters: Double) {
-        val route = currentRoute ?: return
-        currentDistanceMeters = distanceMeters.coerceAtLeast(0.0)
-        val sessionId = ++currentSessionId
-        launchSimulationLoop(sessionId, route, currentSpeedKmh, currentDistanceMeters, currentMode)
+    private fun seekToDistance(scope: String, distanceMeters: Double) {
+        val key = SimulationScope.of(scope)
+        val run = runs[key] ?: return
+        run.distanceMeters = distanceMeters.coerceAtLeast(0.0)
+        run.sessionId = nextSession()
+        launchSimulationLoop(run)
     }
 
-    private fun setRouteMode(mode: RouteMode) {
-        val route = currentRoute
-        currentMode = mode
-        if (route == null) {
-            Diag.i(TAG, "运行方式切换为 $mode（当前无路线，仅记录）")
+    private fun setRouteMode(scope: String, mode: RouteMode) {
+        val key = SimulationScope.of(scope)
+        val run = runs[key]
+        if (run == null) {
+            Diag.i(TAG, "运行方式切换为 $mode（scope=$key 当前无路线，仅记录）")
             return
         }
-        val updated = route.copy(mode = mode)
-        currentRoute = updated
-        Diag.i(TAG, "运行方式切换为 $mode")
-        saveSimulationState(
-            active = true, route = updated, speed = currentSpeedKmh,
-            distanceMeters = currentDistanceMeters, mode = mode
-        )
-        if (simulationJob?.isActive == true) {
-            val sessionId = ++currentSessionId
-            launchSimulationLoop(sessionId, updated, currentSpeedKmh, currentDistanceMeters, mode)
+        run.mode = mode
+        val updated = run.route.copy(mode = mode)
+        run.route = updated
+        Diag.i(TAG, "运行方式切换为 $mode (scope=$key)")
+        saveRunsSnapshot()
+        if (run.job?.isActive == true) {
+            run.sessionId = nextSession()
+            launchSimulationLoop(run)
         }
     }
 
     /** 兼容旧的「进度 0..1」入参：折算成绝对距离。 */
-    private fun progressToDistance(progress: Float): Double {
-        val route = currentRoute ?: return currentDistanceMeters
-        val lapDistance = if (currentMode == RouteMode.LOOP && route.closingGapMeters <= RouteSimulator.LOOP_MAX_GAP_M) {
-            route.totalDistanceMeters + route.closingGapMeters
+    private fun progressToDistance(scope: String, progress: Float): Double {
+        val run = runs[SimulationScope.of(scope)] ?: return 0.0
+        val lapDistance = if (run.mode == RouteMode.LOOP && run.route.closingGapMeters <= RouteSimulator.LOOP_MAX_GAP_M) {
+            run.route.totalDistanceMeters + run.route.closingGapMeters
         } else {
-            route.totalDistanceMeters
+            run.route.totalDistanceMeters
         }
         if (lapDistance <= 0.0) return 0.0
-        val lapBase = if (currentMode == RouteMode.ONE_WAY) 0.0 else {
-            kotlin.math.floor(currentDistanceMeters / lapDistance) * lapDistance
+        val lapBase = if (run.mode == RouteMode.ONE_WAY) 0.0 else {
+            kotlin.math.floor(run.distanceMeters / lapDistance) * lapDistance
         }
         return lapBase + lapDistance * progress.coerceIn(0f, 1f)
     }
@@ -595,21 +762,16 @@ class MockLocationService : Service() {
     }
 
     private fun startPointMock(lat: Double, lon: Double) {
-        userStopped = false
-        val sessionId = ++currentSessionId
-
-        // Mutual exclusion: cancel route simulation
-        simulationJob?.cancel()
-        saveSimulationState(active = false)
-        stateRepo.onStopped()
-        com.mockrun.app.hook.HookStateBridge.setMovingSimulation(false, null)
+        // 单点驻留是「全局范围」的一种模拟：只和全局路线互斥，分流路线继续跑。
+        runs[SimulationScope.GLOBAL]?.let { stopRun(SimulationScope.GLOBAL) }
         pointMockJob?.cancel()
+        pointMockRunning = true
 
         // 同 route：先探测真实 fix，再发布配置并决定 Provider 兜底。
         val hasHardwareFix = runCatching {
             locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER) != null
         }.getOrDefault(false)
-        com.mockrun.app.hook.HookStateBridge.update(this, true, lat, lon)
+        com.mockrun.app.hook.HookStateBridge.update(this, true, lat, lon, scope = SimulationScope.GLOBAL)
         if (!mockEngine.isRegistered() &&
             !mockEngine.register(forceProvider = !hasHardwareFix && !HookChannelPrefs.isLspatch(this))
         ) {
@@ -617,9 +779,10 @@ class MockLocationService : Service() {
             if (HookChannelPrefs.isLspatch(this) && com.mockrun.app.hook.HookStateBridge.isHookActive) {
                 Diag.w(TAG, "LSPatch: test provider unavailable — continue with in-target hook only")
             } else {
+                pointMockRunning = false
                 com.mockrun.app.hook.HookStateBridge.update(this, false, lat, lon)
                 stateRepo.onError("权限不足：请在手机【开发者选项】中将 Fake GPS 设为「模拟位置信息应用」")
-                stopSelf()
+                stopSelfIfIdle()
                 return
             }
         }
@@ -627,12 +790,7 @@ class MockLocationService : Service() {
         savePointMockState(active = true, lat = lat, lon = lon)
         stateRepo.setPointMock(true, com.mockrun.app.domain.model.WayPoint(lat, lon))
         stateRepo.updateJoystickLocation(lat, lon)
-        val notif = buildNotification("单点虚拟定位已生效: ${"%.4f".format(lat)}, ${"%.4f".format(lon)}")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
-        } else {
-            startForeground(NOTIFICATION_ID, notif)
-        }
+        updateNotification("单点虚拟定位已生效: ${"%.4f".format(lat)}, ${"%.4f".format(lon)}")
 
         // IMMEDIATELY inject upon start!
         mockEngine.inject(
@@ -644,17 +802,15 @@ class MockLocationService : Service() {
             accuracyM = 1.0f
         )
 
+        val session = ++pointMockSession
         pointMockJob = serviceScope.launch {
             var tick = 0
             // 真实 GNSS 静止时的水平误差典型值 3-8 m，而且是连续游走（有惯性），
-            // 不是每 tick 独立重摇的白噪声。原实现用 ±0.000002°（约 ±0.22 m）
-            // 的独立随机 —— 散点是一个半径 0.22 m 的圆，比真实 GPS 稳定得多。
-            //
-            // 改用 Ornstein-Uhlenbeck 过程近似：每 tick 保留大部分上一次偏移，
-            // 只注入少量新扰动。稳态半径约 ±4 m，且是连续游走。
+            // 不是每 tick 独立重摇的白噪声。原实现用 ±0.000002°（约 ±0.22 m）的独立随机 ——
+            // 散点是一个半径 0.22 m 的圆，比真实 GPS 稳定得多。改用 Ornstein-Uhlenbeck 过程近似。
             var ouLat = 0.0
             var ouLon = 0.0
-            while (isActive && sessionId == currentSessionId) {
+            while (isActive && pointMockRunning && session == pointMockSession) {
                 runCatching {
                     val ouStep = 0.000005
                     val ouRetain = 0.92
@@ -681,7 +837,8 @@ class MockLocationService : Service() {
                             currentLon,
                             25.0,
                             0f,
-                            0f
+                            0f,
+                            scope = SimulationScope.GLOBAL
                         )
                     }
                     if (tick % 20 == 0) {
@@ -694,32 +851,38 @@ class MockLocationService : Service() {
     }
 
     private fun stopPointMock() {
-        userStopped = true
-        currentSessionId++
+        pointMockRunning = false
+        pointMockSession++
         pointMockJob?.cancel()
         savePointMockState(active = false)
         stateRepo.setPointMock(false)
+        com.mockrun.app.hook.HookStateBridge.clearScopeFeed(SimulationScope.GLOBAL)
         // 摇杆活着时不要碰 HookStateBridge：update(false) 会把 is_active 清掉，
         // 摇杆的下一次注入之前目标应用会读到真实位置（观感就是「摇杆时好时坏」）。
         if (!stateRepo.isJoystickActive.value) {
             com.mockrun.app.hook.HookStateBridge.update(this, false)
             CoordinateConverter.flushRealLocation(this)
-            mockEngine.unregister()
-            MockLocationEngine.forceCleanAllTestProviders(this)
+            if (runs.isEmpty()) {
+                mockEngine.unregister()
+                MockLocationEngine.forceCleanAllTestProviders(this)
+            }
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        stopSelfIfIdle()
     }
 
-    private fun injectLocation(point: SimulatedPoint) {
-        mockEngine.inject(
-            latitude = point.latitude,
-            longitude = point.longitude,
-            altitude = point.altitude,
-            speedMps = point.speed,
-            bearingDeg = point.bearing,
-            accuracyM = 2.0f
-        )
+    private fun injectLocation(point: SimulatedPoint, scope: String) {
+        // 只有全局路线改系统级 provider；分流路线只喂 hook 的分流通道，
+        // 否则「给微信单独跑的路线」会把整台设备的定位一起带走。
+        if (SimulationScope.isGlobal(scope)) {
+            mockEngine.inject(
+                latitude = point.latitude,
+                longitude = point.longitude,
+                altitude = point.altitude,
+                speedMps = point.speed,
+                bearingDeg = point.bearing,
+                accuracyM = 2.0f
+            )
+        }
         com.mockrun.app.hook.HookStateBridge.update(
             context = this,
             active = true,
@@ -727,11 +890,22 @@ class MockLocationService : Service() {
             lon = point.longitude,
             alt = point.altitude,
             bear = point.bearing,
-            spd = point.speed
+            spd = point.speed,
+            scope = scope,
+            moving = true
         )
     }
 
     // ---- Foreground Notification & WakeLock ----
+
+    private fun foreground(text: String) {
+        val notif = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+        } else {
+            startForeground(NOTIFICATION_ID, notif)
+        }
+    }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -780,6 +954,8 @@ class MockLocationService : Service() {
     }
 
     private fun updateNotification(contentText: String) {
+        if (contentText == lastNotifySummary) return
+        lastNotifySummary = contentText
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIFICATION_ID, buildNotification(contentText))
     }

@@ -2791,7 +2791,10 @@ class XposedLocationHook : IXposedHookLoadPackage {
                         fetchProviderLiveLocation(ruleKey)?.let { feed ->
                             if (feed.isMoving && feed.movingTarget == ruleKey) return feed.location
                         }
-                        // LSPosed 侧的范围信号同上：定向移动只给对应的分流。
+                        // Root / LSPosed 通道：分流自己的实时坐标写在 fake_gps_scoped.json
+                        // （以及 Settings.Global 的 fake_gps_scoped）里，按规则键取。
+                        // 这是「全局路线与分流路线同时跑」在 root 通道下的取数路径。
+                        readScopedFeed(ruleKey)?.let { return it }
                         val isRouteSimulating = runCatching { getSystemProperty("debug.fakegps.is_route") == "1" }.getOrDefault(false)
                         if (isRouteSimulating) {
                             val movingTarget = runCatching { getSystemProperty("debug.fakegps.moving_target") }.getOrDefault("")
@@ -3119,7 +3122,8 @@ class XposedLocationHook : IXposedHookLoadPackage {
             ctx.contentResolver.call(
                 Uri.parse("content://com.mockrun.app.hook.provider"),
                 "getLiveLocation",
-                null,
+                // arg = 生效范围：null/空 = 全局；规则键 = 只看那条分流自己的实时坐标。
+                forRuleKey,
                 null
             )
         }.logFailure(TAG, "channel 7: ContentProvider getLiveLocation", Diag.Level.DEBUG).getOrNull()
@@ -3168,6 +3172,80 @@ class XposedLocationHook : IXposedHookLoadPackage {
         )
         lastLiveFetchResult = LiveFeed(loc, isMoving, movingTarget)
         return lastLiveFetchResult
+    }
+
+    /**
+     * 读某个分流范围自己的实时坐标（root / LSPosed 通道）。
+     *
+     * 文件格式：`{ "包名_用户id": { "lat":..,"lon":..,"alt":..,"bearing":..,"speed":..,
+     * "time":..,"elapsed":..,"moving":true } }` —— 由 app 侧 [com.mockrun.app.hook.HookStateBridge]
+     * 每 tick 写入；只有 `moving=true` 的快照才生效（单点驻留不走分流通道）。
+     *
+     * 三处来源按可靠性排序：/data/system（system_server 目录）→ /data/local/tmp（Android 11+
+     * 对 system_server 唯一稳定可读）→ Settings.Global（需要设置写入权限，作为跨进程兜底）。
+     * 读不到或快照过期都返回 null，调用方退回规则里的静态坐标。
+     */
+    /** 分流快照的单条缓存：每个 location 分发都读文件太贵（8 次/秒 × 2 个文件）。 */
+    @Volatile private var scopedFeedCacheAt: Long = 0L
+    @Volatile private var scopedFeedCacheScope: String? = null
+    @Volatile private var scopedFeedCache: SpoofLocation? = null
+
+    private fun readScopedFeed(scope: String): SpoofLocation? {
+        if (scope.isEmpty()) return null
+        val nowMs = System.currentTimeMillis()
+        // 120ms 缓存：与 ContentProvider 实时通道同一量级，够跟手又不用每次读盘。
+        if (scopedFeedCacheScope == scope && nowMs - scopedFeedCacheAt < 120L) return scopedFeedCache
+        val sources = listOf(
+            { java.io.File("/data/system/fake_gps_scoped.json") },
+            { java.io.File("/data/local/tmp/fake_gps_scoped.json") }
+        )
+        for (source in sources) {
+            val text = runCatching {
+                val f = source()
+                if (f.exists() && f.canRead()) f.readText() else null
+            }.logFailure(TAG, "read scoped feed file", Diag.Level.DEBUG).getOrNull() ?: continue
+            parseScopedFeed(text, scope, nowMs)?.let { hit ->
+                scopedFeedCacheScope = scope
+                scopedFeedCacheAt = nowMs
+                scopedFeedCache = hit
+                return hit
+            }
+        }
+        val globalText = runCatching {
+            val ctx = getAnyContext() ?: return@runCatching null
+            android.provider.Settings.Global.getString(ctx.contentResolver, "fake_gps_scoped")
+        }.logFailure(TAG, "read scoped feed from Settings.Global", Diag.Level.DEBUG).getOrNull()
+        val result = globalText?.let { parseScopedFeed(it, scope, nowMs) }
+        scopedFeedCacheScope = scope
+        scopedFeedCacheAt = nowMs
+        scopedFeedCache = result
+        return result
+    }
+
+    private fun parseScopedFeed(text: String, scope: String, nowMs: Long): SpoofLocation? {
+        if (text.isEmpty() || !text.contains(scope)) return null
+        val obj = runCatching {
+            com.google.gson.JsonParser.parseString(text).asJsonObject.getAsJsonObject(scope)
+        }.logFailure(TAG, "parse scoped feed json", Diag.Level.DEBUG).getOrNull() ?: return null
+        val moving = runCatching { obj.get("moving")?.asBoolean ?: false }.getOrDefault(false)
+        if (!moving) return null
+        val lat = runCatching { obj.get("lat").asDouble }.getOrNull() ?: return null
+        val lon = runCatching { obj.get("lon").asDouble }.getOrNull() ?: return null
+        if (lat == 0.0 && lon == 0.0) return null
+        val elapsed = runCatching { obj.get("elapsed")?.asLong ?: 0L }.getOrDefault(0L)
+        if (!isLeaseValid(elapsed)) return null
+        val ts = runCatching { obj.get("time")?.asLong ?: 0L }.getOrDefault(0L)
+        if (ts > 0L && nowMs - ts > 20_000L) return null
+        return SpoofLocation(
+            isActive = true,
+            latitude = lat,
+            longitude = lon,
+            altitude = runCatching { obj.get("alt")?.asDouble ?: 50.0 }.getOrDefault(50.0),
+            bearing = runCatching { obj.get("bearing")?.asFloat ?: 0f }.getOrDefault(0f),
+            speed = runCatching { obj.get("speed")?.asFloat ?: 0f }.getOrDefault(0f),
+            timestamp = ts,
+            elapsed = elapsed
+        )
     }
 
     private fun createSpoofedLocation(provider: String, spoof: SpoofLocation): Location {

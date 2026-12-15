@@ -1,21 +1,21 @@
 {
-  "versionName": "v2.6.0-lspatch.1",
-  "versionCode": 77,
+  "versionName": "v2.6.0-lspatch.2",
+  "versionCode": 78,
   "releaseDate": "2026-12-15",
   "minSdk": 29,
-  "releaseNotes": "FakeGPS-next v2.6.0-lspatch.1：同步上游 2.6.0（全新设置中心、液态玻璃「流畅 / 精细」双档、地图面板与底栏焕新），并继续保留本 Fork 的 LSPatch 免 Root 注入通道、实时坐标同步与分流优先级修复。\n\n【本次同步（上游 2.6.0）】\n· 新增「设置」首页与「外观」页：液态玻璃开关、流畅 / 精细档、跟随系统省电、强调色、自定义 HEX 与背景壁纸。\n· 「功能」页重构为当前位置卡片、启停主按钮、快捷操作与工具 / 管理入口。\n· 位置面板、路线面板、地图按钮、弹窗、路线库、巡航与轨迹页统一新风格；backdrop 图层录制与装饰缓存优化。\n\n【Fork 保留能力（LSPatch）】\n· 注入通道三选一：Provider（免 Root）/ LSPosed（需 Root）/ LSPatch（免 Root 逐应用），注入通道入口在新版设置中心内。\n· getLiveLocation 实时坐标通道排在所有 Root 通道之前，逐 tick 读取目标进程内存态，路线与摇杆在 LSPatch 下实时生效。\n· 优先级：启用分流 > 全局模拟 > 真实位置；暂停分流回退全局，「透传真实位置」是唯一排除；LSPatch 通道禁用系统 test provider。\n· 摇杆按范围维护独立位置，切换胶囊不再搬动全局驻留点；路线页同样支持「全局通用 / 分流应用」。\n\n【验证】\n· 单元测试全部通过，签名 Release 构建通过，签名与官方 2.5.2 / 2.6.0 同一证书，可直接覆盖安装。",
-  "releaseUrl": "https://github.com/{laopan2020}/FakeGPS-next/releases/tag/v2.6.0-lspatch.1",
-  "downloadUrl": "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk",
-  "downloadUrlVersioned": "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk",
-  "sha256": "b6e468b745f68debdcd6de6fd8d83bb896cfccf86bd19850415a776c90618ccb",
-  "sizeBytes": 4355408,
+  "releaseNotes": "FakeGPS-next v2.6.0-lspatch.2：全局与每条分流各自拥有独立路线，可以同时开跑，分流仍然优先于全局；修掉左上角胶囊点击时的灰色矩形底色。\n\n【路线按范围独立】\n· 全局通用与每一条分流都有**自己的**路线草稿与运行进度：切换胶囊就切换到对应那条路线的航点、进度与启停按钮。\n· 同一条路线不再被两个范围共用：给微信画的路线和全局路线互不覆盖，切胶囊不会把另一条冲掉。\n· 全局与分流可以**同时**启用模拟：全局路线走系统级通道（setprop / Settings.Global / mock provider），分流路线只写该分流自己的通道，目标应用进程内的 hook 按「分流 > 全局 > 真实位置」取值。\n· 路线的各条控制（暂停 / 继续 / 停止 / 调速 / 拖动进度 / 运行方式）只作用于当前胶囊选中的那一条，其它范围继续跑。\n· 通知栏与胶囊会标出正在运行的范围；从最近任务划掉应用时，正在跑的多条路线会按范围逐个复活。\n\n【修复】\n· 左上角定位胶囊与分流胶囊点击时出现一个半透明灰色矩形：点击涟漪在形状裁剪之前绘制。现在涟漪按胶囊形状裁剪，不再露出方形底色。\n\n【验证】\n· 单元测试 224 项全部通过（新增多范围并行、分范围快照隔离、分流不回落全局等 8 项）；签名 Release 构建通过，签名证书与历史版本一致。",
+  "releaseUrl": "https://github.com/{laopan2020}/FakeGPS-next/releases/tag/v2.6.0-lspatch.2",
+  "downloadUrl": "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
+  "downloadUrlVersioned": "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
+  "sha256": "",
+  "sizeBytes": 0,
   "contact": "1498740182@qq.com",
   "homepage": "https://github.com/laopan2020/FakeGPS-next",
   "upstream": "https://github.com/Elysia-SHY/FakeGPS-next",
   "mirrorUrls": [
-    "https://gh-proxy.com/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk",
-    "https://ghproxy.net/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk",
-    "https://gh.llkk.cc/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk",
-    "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk"
+    "https://gh-proxy.com/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
+    "https://ghproxy.net/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
+    "https://gh.llkk.cc/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk",
+    "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.2/FakeGPS-next-v2.6.0-lspatch.2-release.apk"
   ]
 }

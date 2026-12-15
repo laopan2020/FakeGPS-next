@@ -65,6 +65,10 @@ class SimulationViewModel @Inject constructor(
     private val _activeTargetKey = MutableStateFlow(restoredTargetRule?.key)
     val activeTargetKey: StateFlow<String?> = _activeTargetKey.asStateFlow()
 
+    /** 每个范围（全局 + 每条分流）各自的路线运行快照，供胶囊显示「运行中」。 */
+    val scopedRuns: StateFlow<Map<String, com.mockrun.app.core.location.ScopedSimulation>> =
+        stateRepo.scopedRuns
+
     fun setActiveTargetKey(key: String?) {
         val rule = key?.let { targetKey -> multiTargetRepo.rules.value.firstOrNull { it.key == targetKey } }
         _activeTargetKey.value = rule?.key
@@ -73,18 +77,10 @@ class SimulationViewModel @Inject constructor(
             stateRepo.updateSelectedTarget(rule.latitude, rule.longitude)
             lastMockSelectionStore.saveLocation(rule.latitude, rule.longitude)
         }
-        // 路线/摇杆运行中切换胶囊：立即改发布范围（全局 ↔ 某条分流）。
-        // 三个服务同进程，HookStateBridge 是内存态，直接改即可；
-        // 摇杆服务还要同步自己的 scopeTargetKey（它每 tick 会自愈范围），
-        // 否则下一 tick 会把刚改的范围覆盖回旧值。
-        val status = stateRepo.state.value.status
-        val routeActive = status is com.mockrun.app.domain.model.SimulationStatus.Running ||
-            status is com.mockrun.app.domain.model.SimulationStatus.Paused
-        if (routeActive) {
-            runCatching {
-                com.mockrun.app.hook.HookStateBridge.setMovingSimulation(true, rule?.key)
-            }
-        }
+        // 切换胶囊 = 切换界面聚焦的范围：路线进度、路线草稿、开始/停止按钮全部跟着切换。
+        // 不再去改任何一条路线的生效范围 —— 每条路线在启动时就绑定死了自己的范围，
+        // 全局与分流可以同时跑，切胶囊只影响「你现在看/操作哪一条」。
+        stateRepo.setFocusedScope(rule?.key)
         if (stateRepo.isJoystickActive.value) {
             runCatching {
                 val intent = Intent(
@@ -339,12 +335,16 @@ class SimulationViewModel @Inject constructor(
                 return@launch
             }
 
-            // Mutual Exclusion: Stop Point Mock & Joystick if active
-            if (stateRepo.isPointMockActive.value) {
-                stopPointMock(context)
-            }
-            if (stateRepo.isJoystickActive.value) {
-                context.stopService(Intent(context, com.mockrun.app.core.location.FloatingJoystickService::class.java))
+            // 互斥只发生在「同一个范围」内：全局路线开跑会顶掉单点/摇杆（它们写同一条全局通道），
+            // 分流路线不影响全局模拟，也不影响别的分流 —— 那正是并行多路线的前提。
+            val scopeKey = _activeTargetKey.value
+            if (scopeKey == null) {
+                if (stateRepo.isPointMockActive.value) {
+                    stopPointMock(context)
+                }
+                if (stateRepo.isJoystickActive.value) {
+                    context.stopService(Intent(context, com.mockrun.app.core.location.FloatingJoystickService::class.java))
+                }
             }
 
             stateRepo.prepareRoute(route)
@@ -355,7 +355,7 @@ class SimulationViewModel @Inject constructor(
                 }
                 putExtra(MockLocationService.EXTRA_SPEED, speedKmh)
                 // 路线范围：全局通用（null）或只给当前选中的分流应用。
-                putExtra(MockLocationService.EXTRA_TARGET_KEY, _activeTargetKey.value)
+                putExtra(MockLocationService.EXTRA_TARGET_KEY, scopeKey)
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -369,6 +369,7 @@ class SimulationViewModel @Inject constructor(
         return permissionCoordinator.resolvePermission(context)
     }
 
+    /** 暂停：只暂停当前聚焦范围的路线，其它范围照常跑。 */
     fun pauseSimulation(context: Context) {
         sendCommand(context, MockLocationService.ACTION_PAUSE)
     }
@@ -377,14 +378,25 @@ class SimulationViewModel @Inject constructor(
         sendCommand(context, MockLocationService.ACTION_RESUME)
     }
 
+    /**
+     * 停止当前聚焦范围的路线。
+     *
+     * 全局与分流的清理动作不同：全局还要收回 test provider、清系统级残留；
+     * 分流只清自己那条通道。这里只做与范围无关的收尾，具体按范围在服务里处理。
+     */
     fun stopSimulation(context: Context) {
-        com.mockrun.app.hook.HookStateBridge.update(context, false)
-        com.mockrun.app.core.location.MockLocationEngine.forceCleanAllTestProviders(context)
-        com.mockrun.app.core.location.CoordinateConverter.flushRealLocation(context)
-        viewModelScope.launch(Dispatchers.IO) {
-            if (InjectionModePrefs.isRootMode(context) && rootBridge.isRootAvailable()) {
-                rootBridge.restoreScanningHardware()
+        val scopeKey = _activeTargetKey.value
+        if (scopeKey == null) {
+            com.mockrun.app.hook.HookStateBridge.update(context, false)
+            com.mockrun.app.core.location.MockLocationEngine.forceCleanAllTestProviders(context)
+            com.mockrun.app.core.location.CoordinateConverter.flushRealLocation(context)
+            viewModelScope.launch(Dispatchers.IO) {
+                if (InjectionModePrefs.isRootMode(context) && rootBridge.isRootAvailable()) {
+                    rootBridge.restoreScanningHardware()
+                }
             }
+        } else {
+            com.mockrun.app.hook.HookStateBridge.clearScopeFeed(scopeKey)
         }
         sendCommand(context, MockLocationService.ACTION_STOP)
     }
@@ -393,6 +405,7 @@ class SimulationViewModel @Inject constructor(
         val intent = Intent(context, MockLocationService::class.java).apply {
             action = MockLocationService.ACTION_SET_SPEED
             putExtra(MockLocationService.EXTRA_SPEED, speedKmh)
+            putExtra(MockLocationService.EXTRA_SCOPE, _activeTargetKey.value.orEmpty())
         }
         ContextCompat.startForegroundService(context, intent)
     }
@@ -402,6 +415,7 @@ class SimulationViewModel @Inject constructor(
         val intent = Intent(context, MockLocationService::class.java).apply {
             action = MockLocationService.ACTION_SET_MODE
             putExtra(MockLocationService.EXTRA_ROUTE_MODE, mode.name)
+            putExtra(MockLocationService.EXTRA_SCOPE, _activeTargetKey.value.orEmpty())
         }
         runCatching { ContextCompat.startForegroundService(context, intent) }
     }
@@ -410,6 +424,7 @@ class SimulationViewModel @Inject constructor(
         val intent = Intent(context, MockLocationService::class.java).apply {
             action = MockLocationService.ACTION_SEEK
             putExtra(MockLocationService.EXTRA_SEEK_PROGRESS, progressPercent)
+            putExtra(MockLocationService.EXTRA_SCOPE, _activeTargetKey.value.orEmpty())
         }
         ContextCompat.startForegroundService(context, intent)
     }
@@ -446,6 +461,7 @@ class SimulationViewModel @Inject constructor(
     private fun sendCommand(context: Context, action: String) {
         val intent = Intent(context, MockLocationService::class.java).apply {
             this.action = action
+            putExtra(MockLocationService.EXTRA_SCOPE, _activeTargetKey.value.orEmpty())
         }
         ContextCompat.startForegroundService(context, intent)
     }

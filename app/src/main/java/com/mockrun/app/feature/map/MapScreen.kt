@@ -291,6 +291,20 @@ fun MapScreen(
     val realPhysicalLocation by simulationViewModel.realPhysicalLocation.collectAsState()
     val multiTargetRules by simulationViewModel.multiTargetRules.collectAsState()
     val activeTargetKey by simulationViewModel.activeTargetKey.collectAsState()
+    // 每个范围（全局 + 各分流）的路线运行快照：胶囊上标「运行中」，路线面板显示当前聚焦范围
+    val scopedRuns by simulationViewModel.scopedRuns.collectAsState()
+
+    // 切胶囊 = 切换「当前编辑/查看的那条路线」：先把草稿换成该范围的，再按该范围的运行状态重置阶段。
+    LaunchedEffect(activeTargetKey) {
+        mapViewModel.setActiveScope(activeTargetKey)
+        routeStage = when {
+            simState.status is com.mockrun.app.domain.model.SimulationStatus.Running ||
+                simState.status is com.mockrun.app.domain.model.SimulationStatus.Paused -> RouteStage.RUNNING
+            mapViewModel.drawnWaypoints.value.size >= 2 -> RouteStage.READY
+            else -> RouteStage.SELECTING
+        }
+    }
+
     val isRootAvailable by simulationViewModel.isRootAvailable.collectAsState()
     val sensorState by simulationViewModel.sensorState.collectAsState()
     // v2.4.1：轨迹录制从「关于 → 路线库」提到路线面板，直接可见
@@ -948,6 +962,10 @@ fun MapScreen(
                     AtlasSurface(
                         modifier = Modifier
                             .weight(1f, fill = false)
+                            // 点击涟漪必须在形状裁剪之后应用：AtlasSurface 把外部 modifier
+                            // 放在自己 .clip(shape) 之前，若在这里直接 .clickable，涟漪会画成
+                            // 一个半透明灰色矩形，而不是圆角卡片。
+                            .clip(AppShapes.card)
                             .clickable {
                                 val isGcjMap = currentMapType != MapSourceType.OPEN_STREET_MAP
                                 val (tLat, tLon) = if (isGcjMap) CoordinateConverter.wgs84ToGcj02(activeCoord.first, activeCoord.second) else activeCoord
@@ -1167,6 +1185,7 @@ fun MapScreen(
                                 elevation = if (isSelected) 8.dp else 3.dp,
                                 modifier = Modifier
                                     .height(48.dp)
+                                    .clip(AppShapes.pill)
                                     .clickable {
                                         simulationViewModel.setActiveTargetKey(null)
                                         val isGcjMap = currentMapType != MapSourceType.OPEN_STREET_MAP
@@ -1195,6 +1214,18 @@ fun MapScreen(
                                             selectionColors.unselectedContent
                                         }
                                     )
+                                    // 该范围的路线正在跑（含暂停）：胶囊上直接标出来，
+                                    // 否则切到别的分流后用户看不出全局其实还在走。
+                                    if (scopedRuns[com.mockrun.app.core.location.SimulationScope.GLOBAL]?.isActive == true) {
+                                        Spacer(Modifier.width(5.dp))
+                                        Icon(
+                                            Icons.Default.PlayArrow,
+                                            contentDescription = "全局路线运行中",
+                                            modifier = Modifier.size(13.dp),
+                                            tint = if (isSelected) selectionColors.onPrimaryContainer
+                                            else MaterialTheme.colorScheme.primary
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1227,6 +1258,7 @@ fun MapScreen(
                                 elevation = if (isSelected) 8.dp else 3.dp,
                                 modifier = Modifier
                                     .height(48.dp)
+                                    .clip(AppShapes.pill)
                                     .clickable {
                                         simulationViewModel.setActiveTargetKey(rule.key)
                                         locationAimingCoord = rule.latitude to rule.longitude
@@ -1262,6 +1294,16 @@ fun MapScreen(
                                             MaterialTheme.colorScheme.onSurfaceVariant
                                         }
                                     )
+                                    if (scopedRuns[rule.key]?.isActive == true) {
+                                        Spacer(Modifier.width(5.dp))
+                                        Icon(
+                                            Icons.Default.PlayArrow,
+                                            contentDescription = "${rule.appName} 路线运行中",
+                                            modifier = Modifier.size(13.dp),
+                                            tint = if (isSelected) selectionColors.onSecondaryContainer
+                                            else MaterialTheme.colorScheme.primary
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1276,6 +1318,7 @@ fun MapScreen(
                                 elevation = 3.dp,
                                 modifier = Modifier
                                     .height(48.dp)
+                                    .clip(AppShapes.pill)
                                     .clickable { showMapAppPickerSheet = true }
                             ) {
                                 Row(

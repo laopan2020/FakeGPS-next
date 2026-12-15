@@ -13,7 +13,7 @@
 [![LSPatch](https://img.shields.io/badge/Hook-LSPatch_No--Root-34C759.svg?style=flat-square)](https://github.com/LSPosed/LSPatch)
 [![License](https://img.shields.io/badge/License-Apache_2.0-5856D6.svg?style=flat-square)](LICENSE)
 
-> **当前版本**：`v2.6.0-lspatch.1`（`versionCode = 77`）—— 同步上游 2.6.0，并保留 LSPatch 免 Root 注入通道与分流/摇杆修复。
+> **当前版本**：`v2.6.0-lspatch.2`（`versionCode = 78`）—— 同步上游 2.6.0；全局与每条分流各自独立路线、可同时模拟，分流优先。
 >
 > 版本号以 [`app/build.gradle.kts`](app/build.gradle.kts) 的 `versionName` / `versionCode` 为准，`version.json`、`package.json`、本文档与 [CHANGELOG.md](CHANGELOG.md) 与其保持一致。
 
@@ -293,6 +293,7 @@ A：可以。Root 模式与免 Root 模式都不依赖 LSPosed；LSPosed 是可�
 
 完整的历史演进记录见 [CHANGELOG.md](CHANGELOG.md)。
 
+- **[v2.6.0-lspatch.2]** (2026-12-15)：路线按范围独立 —— 全局与每条分流各存各的路线草稿与进度，切胶囊即切到对应路线；两条可同时开跑，hook 侧仍是「分流 > 全局 > 真实位置」；修复胶囊点击的灰色矩形底色。
 - **[v2.6.0-lspatch.1]** (2026-12-15)：同步上游 `v2.6.0`（设置中心、液态玻璃「流畅 / 精细」双档、功能页与面板焕新），保留 LSPatch 免 Root 注入通道、`getLiveLocation` 实时坐标通道与「启用分流 > 全局 > 真实位置」优先级；注入通道仍为三选一弹窗（Provider / LSPosed / LSPatch），路线页与定位页共用分流胶囊，摇杆启动携带当前范围点位。
 - **[v2.5.2-lspatch.8]** (2026-12-11)：新增 LSPatch 免 Root 注入通道（`HookChannel.LSPATCH`）与 `getLiveLocation` 实时坐标通道，路线模拟与悬浮摇杆在被注入应用内同样连续跟随；修正优先级为「启用分流 > 全局 > 真实位置」（暂停分流回退全局，透传才是排除）；LSPatch 通道不注册系统 test provider、不写系统级坐标残留；注入通道弹窗套用应用主题；摇杆按范围维护位置，切胶囊不再搬动全局点，手动选点会同步摇杆起点。
 - **[v2.5.0]** (2026-11-24)：Liquid Glass 界面重构、Material 3 迁移、自定义强调色与三段式抽屉。

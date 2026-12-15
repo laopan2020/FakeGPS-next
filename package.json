@@ -1,6 +1,6 @@
 {
   "name": "fakegps-next",
-  "version": "2.6.0-lspatch.1",
+  "version": "2.6.0-lspatch.2",
   "description": "FakeGPS-next: Android System-Level Deep Hook Virtual Location & Route Simulation (LSPatch fork)",
   "private": true,
   "homepage": "https://github.com/laopan2020/FakeGPS-next",

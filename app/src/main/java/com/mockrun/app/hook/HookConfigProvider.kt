@@ -183,6 +183,132 @@ object HookStateBridge {
     var movingTargetKey: String? = null
         private set
 
+    /**
+     * 单个生效范围的实时坐标快照。
+     *
+     * [scope] 为空串表示全局范围；非空是规则键 `包名_用户id`。分流的路线/摇杆写自己的快照，
+     * 目标进程里的 hook 只读「自己那条分流」的快照 —— 全局与分流因此可以同时跑，且分流优先。
+     */
+    data class ScopedFeed(
+        val latitude: Double,
+        val longitude: Double,
+        val altitude: Double,
+        val bearing: Float,
+        val speed: Float,
+        val timestamp: Long,
+        val elapsed: Long,
+        val moving: Boolean,
+        val targetKey: String
+    )
+
+    /** key = 范围（空串 = 全局，非空 = 规则键）。 */
+    private val scopeFeeds = java.util.concurrent.ConcurrentHashMap<String, ScopedFeed>()
+
+    /**
+     * 取某个范围的实时坐标。
+     *
+     * **只返回该范围自己的快照，绝不回落到全局**：分流应用命中自己的规则时必须用自己那条路线，
+     * 拿不到就退回规则里的静态点 —— 这正是「分流优先级高于全局」的实现点。
+     * 全局范围（空串）的快照由本对象的单值字段镜像而来（[update] 每次都会刷新）。
+     */
+    fun feedFor(scope: String): ScopedFeed? =
+        if (scope.isEmpty()) globalFeedSnapshot() else scopeFeeds[scope]
+
+    private fun globalFeedSnapshot(): ScopedFeed {
+        val moving = isMovingSimulation && movingTargetKey.isNullOrEmpty()
+        return ScopedFeed(
+            latitude = latitude,
+            longitude = longitude,
+            altitude = altitude,
+            bearing = bearing,
+            speed = speed,
+            timestamp = updateTimestamp,
+            elapsed = updateElapsed,
+            moving = moving,
+            targetKey = movingTargetKey.orEmpty()
+        )
+    }
+
+    fun clearScopeFeed(scope: String) {
+        if (scope.isEmpty()) {
+            scopeFeeds.remove("")
+        } else {
+            scopeFeeds.remove(scope)
+        }
+        publishScopedFeeds()
+    }
+
+    fun clearAllScopeFeeds() {
+        scopeFeeds.clear()
+        publishScopedFeeds()
+    }
+
+    /** 当前所有分流范围的快照（不含全局，全局走单值通道）。 */
+    fun scopedFeedsJson(): String {
+        // 只有全局镜像（空串键）时没有分流要发布：返回空串，调用方据此清掉旧文件。
+        if (scopeFeeds.keys.none { it.isNotEmpty() }) return ""
+        return runCatching {
+            val root = com.google.gson.JsonObject()
+            scopeFeeds.forEach { (scope, feed) ->
+                if (scope.isEmpty()) return@forEach
+                root.add(scope, com.google.gson.JsonObject().apply {
+                    addProperty("lat", feed.latitude)
+                    addProperty("lon", feed.longitude)
+                    addProperty("alt", feed.altitude)
+                    addProperty("bearing", feed.bearing)
+                    addProperty("speed", feed.speed)
+                    addProperty("time", feed.timestamp)
+                    addProperty("elapsed", feed.elapsed)
+                    addProperty("moving", feed.moving)
+                })
+            }
+            root.toString()
+        }.logFailure(TAG, "build scoped feeds json", Diag.Level.DEBUG).getOrDefault("")
+    }
+
+    /**
+     * 把分流范围坐标发布到 root 通道（/data 文件 + Settings.Global）。
+     *
+     * LSPatch 走 ContentProvider 实时读取，不需要这里；Root/LSPosed 通道下目标进程内的 hook
+     * 只能读这些文件/设置，所以每条分流路线每 tick 都要落一份。与 [update] 的 su 节流共用
+     * 250ms 窗口，避免每 100ms 起一个 su 进程。
+     */
+    private fun publishScopedFeeds() {
+        val ctx = appContextRef ?: return
+        val json = scopedFeedsJson()
+        val now = System.currentTimeMillis()
+        if (now - lastScopedPublishAt < 250L && json.isNotEmpty()) return
+        lastScopedPublishAt = now
+        asyncScope.launch {
+            runCatching {
+                if (json.isEmpty()) {
+                    android.provider.Settings.Global.putString(ctx.contentResolver, "fake_gps_scoped", "")
+                } else {
+                    android.provider.Settings.Global.putString(ctx.contentResolver, "fake_gps_scoped", json)
+                }
+            }.logFailure(TAG, "publish scoped feeds to Settings.Global", Diag.Level.DEBUG)
+            val cmd = if (json.isEmpty()) {
+                "rm -f /data/local/tmp/fake_gps_scoped.json /data/system/fake_gps_scoped.json 2>/dev/null"
+            } else {
+                "echo '$json' > /data/system/fake_gps_scoped.json 2>/dev/null; " +
+                    "chmod 644 /data/system/fake_gps_scoped.json 2>/dev/null; " +
+                    "echo '$json' > /data/local/tmp/fake_gps_scoped.json 2>/dev/null; " +
+                    "chmod 644 /data/local/tmp/fake_gps_scoped.json 2>/dev/null; " +
+                    "settings put global fake_gps_scoped '$json' 2>/dev/null"
+            }
+            runCatching {
+                com.mockrun.app.core.location.RootSuBridge().executeCommand(cmd)
+            }.logFailure(TAG, "publish scoped feeds via su", Diag.Level.DEBUG)
+        }
+    }
+
+    @Volatile
+    private var lastScopedPublishAt: Long = 0L
+
+    /** 由 [update] 记录，供 [publishScopedFeeds] 在后台线程写 Settings.Global。 */
+    @Volatile
+    private var appContextRef: android.content.Context? = null
+
     fun setMovingSimulation(moving: Boolean, targetKey: String?) {
         val normalized = targetKey?.takeIf { it.isNotBlank() }
         val changed = isMovingSimulation != moving || movingTargetKey != normalized
@@ -231,7 +357,9 @@ object HookStateBridge {
         lon: Double = longitude,
         alt: Double = 50.0,
         bear: Float = 0f,
-        spd: Float = 0f
+        spd: Float = 0f,
+        scope: String = com.mockrun.app.core.location.SimulationScope.GLOBAL,
+        moving: Boolean = false
     ) {
         // 溯源：真机上出现过"update(true) 之后又被某处 update(false) 清零"，
         // 导致 active=0 / time=0 而坐标还在 —— hook 于是永远判定过期、不接管。
@@ -241,14 +369,38 @@ object HookStateBridge {
             Diag.i(TAG, "update(active=$active) from ${c?.className?.substringAfterLast('.')}.${c?.methodName}")
         }
         isHookActive = active
-        latitude = lat
-        longitude = lon
-        altitude = alt
-        bearing = bear
-        speed = spd
+        // 全局范围才镜像到单值字段：旧通道（setprop / Settings.Global fake_gps_config /
+        // 系统 mock provider）只有一份坐标，分流范围不能把全局位置覆盖掉。
+        val isGlobalScope = scope.isEmpty()
+        if (isGlobalScope) {
+            latitude = lat
+            longitude = lon
+            altitude = alt
+            bearing = bear
+            speed = spd
+        }
         updateTimestamp = System.currentTimeMillis()
         updateElapsed = android.os.SystemClock.elapsedRealtime()
         val elapsed = updateElapsed
+        appContextRef = context ?: appContextRef
+        if (active) {
+            scopeFeeds[scope] = ScopedFeed(
+                latitude = lat,
+                longitude = lon,
+                altitude = alt,
+                bearing = bear,
+                speed = spd,
+                timestamp = updateTimestamp,
+                elapsed = elapsed,
+                moving = moving || (isGlobalScope && isMovingSimulation),
+                targetKey = if (isGlobalScope) movingTargetKey.orEmpty() else scope
+            )
+        }
+        if (!isGlobalScope) {
+            // 分流范围：只写分流通道，不碰全局通道；发布完就可以返回了。
+            if (active) publishScopedFeeds()
+            return
+        }
 
         context?.let { ctx ->
             // PROVIDER 通道没有任何消费者：不再往 setprop / /data 文件 / Settings.Global 发布坐标。
@@ -366,7 +518,18 @@ object HookStateBridge {
                                 append("chmod 771 $pkgDir/shared_prefs 2>/dev/null; ")
                                 // Owner is this app (it is the one writing the prefs), so 0644 still
                                 // lets it write while keeping other apps read-only.
-                                append("chmod 644 $pkgDir/shared_prefs/hook_config.xml 2>/dev/null")
+                                append("chmod 644 $pkgDir/shared_prefs/hook_config.xml 2>/dev/null; ")
+                                // 分流范围的坐标：同一个 su 进程里顺手写掉，避免每 tick 再起一个
+                                val scoped = scopedFeedsJson()
+                                if (scoped.isNotEmpty()) {
+                                    append("echo '$scoped' > /data/system/fake_gps_scoped.json 2>/dev/null; ")
+                                    append("chmod 644 /data/system/fake_gps_scoped.json 2>/dev/null; ")
+                                    append("echo '$scoped' > /data/local/tmp/fake_gps_scoped.json 2>/dev/null; ")
+                                    append("chmod 644 /data/local/tmp/fake_gps_scoped.json 2>/dev/null; ")
+                                    append("settings put global fake_gps_scoped '$scoped' 2>/dev/null")
+                                } else {
+                                    append("rm -f /data/system/fake_gps_scoped.json /data/local/tmp/fake_gps_scoped.json 2>/dev/null")
+                                }
                             }
                         } else {
                             buildString {
@@ -485,7 +648,8 @@ class HookConfigProvider : ContentProvider() {
         // 为了不把「用户正在伪造到哪」泄露给任意应用，这里按调用方 uid 做**自身规则**校验：
         // 只有用户在当前分流里为该包名建过启用中的规则，才返回数据。
         if (method == "getLiveLocation") {
-            return liveLocationForCaller()
+            // arg = 生效范围：空前缀/空 = 全局；非空 = 该分流自己的实时坐标。
+            return liveLocationForCaller(arg.orEmpty())
         }
         if (!isTrustedCaller()) {
             Diag.w(TAG, "refused call '$method' from untrusted uid ${Binder.getCallingUid()}")
@@ -594,7 +758,7 @@ class HookConfigProvider : ContentProvider() {
      *   · 调用方包名在分流里有启用中的规则。
      *   这样既能让被注入的目标应用拿到数据，又不会让任意应用读取用户正在伪造到哪里。
      */
-    private fun liveLocationForCaller(): Bundle? {
+    private fun liveLocationForCaller(scope: String): Bundle? {
         val ctx = runCatching { context }.getOrNull() ?: return null
         val trusted = isTrustedCaller()
         if (!trusted) {
@@ -611,21 +775,29 @@ class HookConfigProvider : ContentProvider() {
                 return null
             }
         }
+        // 分流范围：只回该范围自己的快照。没有就返回 null —— 调用方（hook）会退回规则静态点，
+        // **不能**拿全局坐标顶替，否则「分流优先级高于全局」立刻失效。
+        // 全局范围仍然允许非 moving 的快照：那是单点驻留，LSPatch 下就靠它生效。
+        val feed = HookStateBridge.feedFor(scope) ?: return null
+        if (scope.isEmpty()) {
+            if (!HookStateBridge.isHookActive) return null
+        } else if (!feed.moving) {
+            return null
+        }
+        if (feed.latitude == 0.0 && feed.longitude == 0.0) return null
         return Bundle().apply {
-            putBoolean("is_active", HookStateBridge.isHookActive)
-            putDouble("latitude", HookStateBridge.latitude)
-            putDouble("longitude", HookStateBridge.longitude)
-            putDouble("altitude", HookStateBridge.altitude)
-            putFloat("bearing", HookStateBridge.bearing)
-            putFloat("speed", HookStateBridge.speed)
-            putLong("timestamp", HookStateBridge.updateTimestamp)
+            putBoolean("is_active", true)
+            putDouble("latitude", feed.latitude)
+            putDouble("longitude", feed.longitude)
+            putDouble("altitude", feed.altitude)
+            putFloat("bearing", feed.bearing)
+            putFloat("speed", feed.speed)
+            putLong("timestamp", feed.timestamp)
             // elapsed 是跨进程判断「本次开机是否有效」的唯一依据，必须一起下发。
-            putLong("elapsed", HookStateBridge.updateElapsed)
-            // 连续移动类模拟（路线 / 摇杆）的范围：
-            // is_moving=false 表示单点驻留——规则自带坐标优先，全局只兜底没有规则的应用；
-            // is_moving=true 时 moving_target 为空 = 全局跟随，非空 = 只给那一条分流。
-            putBoolean("is_moving", HookStateBridge.isMovingSimulation)
-            putString("moving_target", HookStateBridge.movingTargetKey.orEmpty())
+            putLong("elapsed", feed.elapsed)
+            // is_moving：单点驻留为 false（规则自带坐标优先），路线/摇杆为 true。
+            putBoolean("is_moving", feed.moving)
+            putString("moving_target", feed.targetKey)
         }
     }
 

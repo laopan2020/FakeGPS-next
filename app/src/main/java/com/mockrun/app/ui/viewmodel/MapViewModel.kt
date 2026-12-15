@@ -40,6 +40,39 @@ class MapViewModel @Inject constructor(
     private val _selectedRoute = MutableStateFlow<Route?>(null)
     val selectedRoute: StateFlow<Route?> = _selectedRoute.asStateFlow()
 
+    /**
+     * 每个生效范围自己的「路线草稿」：全局一份，每条分流各一份。
+     *
+     * 为什么需要：胶囊切到某条分流后，用户在该分流下画的航点、选中的已保存路线都属于那条分流
+     * （它启动的就是这条路线）。不分开存的话，切胶囊会让两条路线互相覆盖 —— 全局画了一半的
+     * 路线被分流那条替换掉，正是「全局和分流共用同一条路线」的根因。
+     */
+    private data class RouteDraft(val waypoints: List<WayPoint>, val route: Route?)
+
+    private val drafts = mutableMapOf<String, RouteDraft>()
+
+    /** 当前聚焦范围（空串 = 全局）。 */
+    @Volatile
+    private var activeScope: String = com.mockrun.app.core.location.SimulationScope.GLOBAL
+
+    fun currentScope(): String = activeScope
+
+    /**
+     * 切换聚焦范围：先把当前范围的草稿存起来，再把目标范围的草稿换上来。
+     *
+     * 已保存的「航线收藏」不参与切换（它属于路线库，不属于某个范围）。
+     */
+    fun setActiveScope(targetKey: String?) {
+        val next = com.mockrun.app.core.location.SimulationScope.of(targetKey)
+        if (next == activeScope) return
+        drafts[activeScope] = RouteDraft(_drawnWaypoints.value, _selectedRoute.value)
+        activeScope = next
+        val draft = drafts[next] ?: RouteDraft(emptyList(), null)
+        _drawnWaypoints.value = draft.waypoints
+        _selectedRoute.value = draft.route
+        Diag.i(TAG, "route draft switched to scope='$next' (${draft.waypoints.size} waypoints)")
+    }
+
     init {
         // 路线航点 / 起终点 / 已规划路线**不跨会话恢复**：冷启动一律清空，
         // 只有「模拟参数设置页」的参数会持久化（见 SimParamStore / CadencePrefs）。
@@ -195,21 +228,30 @@ class MapViewModel @Inject constructor(
         val newPoint = WayPoint(latitude, longitude)
         _drawnWaypoints.update { it + newPoint }
         updateSelectedRouteFromDrawn()
+        persistDraft()
     }
 
     fun removeLastWaypoint() {
         _drawnWaypoints.update { if (it.isNotEmpty()) it.dropLast(1) else it }
         updateSelectedRouteFromDrawn()
+        persistDraft()
     }
 
     fun clearWaypoints() {
         _drawnWaypoints.value = emptyList()
         _selectedRoute.value = null
+        persistDraft()
     }
 
     fun selectRoute(route: Route) {
         _selectedRoute.value = route
         _drawnWaypoints.value = route.waypoints
+        persistDraft()
+    }
+
+    /** 把当前范围的草稿写回内存表（切范围时也会再存一次，双保险）。 */
+    private fun persistDraft() {
+        drafts[activeScope] = RouteDraft(_drawnWaypoints.value, _selectedRoute.value)
     }
 
     fun saveCurrentRoute(name: String, mode: RouteMode = _selectedRoute.value?.mode ?: RouteMode.ONE_WAY) {
