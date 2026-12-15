@@ -1,21 +1,21 @@
 {
-  "versionName": "v2.5.2-lspatch.8",
-  "versionCode": 76,
-  "releaseDate": "2026-12-11",
+  "versionName": "v2.6.0-lspatch.1",
+  "versionCode": 77,
+  "releaseDate": "2026-12-15",
   "minSdk": 29,
-  "releaseNotes": "FakeGPS-next v2.5.2-lspatch.8：在官方 2.5.2 基础上补齐 LSPatch 免 Root 注入，路线模拟与悬浮摇杆在 LSPatch 下实时生效。\n\n【新增 LSPatch 注入通道】\n· 设置页注入通道三选一：Provider（免 Root）/ LSPosed（需 Root）/ LSPatch（免 Root 逐应用）。\n· 通道选择弹窗套用应用主题，选中即写入配置，打包后的目标应用下次启动生效。\n· 通道判定改为「用户显式选择 + 应用侧确认在发布」，LSPatch 进程内没有 system_server 心跳，不能沿用 LSPosed 活性检测。\n\n【实时坐标通道】\n· 新增 getLiveLocation：目标进程每 tick 读取应用内存中的当前坐标，不再只读规则创建时的静态点。\n· 该通道排在所有 Root 通道之前，避免历史 Settings.Global 配置残留导致「全局开了却不生效」。\n· 逐应用授权：无规则的进程读全局；规则启用时读自己的分流坐标；「透传真实位置」的进程不读。\n\n【优先级语义】\n· 启用分流 > 全局模拟 > 真实位置；暂停分流回退全局，「透传真实位置」是唯一排除手段。\n· LSPatch 通道彻底禁用系统 test provider，避免系统级注入破坏分流语义。\n· 全局路线 / 全局摇杆不再覆盖已有规则的应用。\n\n【摇杆与选点】\n· 摇杆为每个范围维护独立位置，切换胶囊不再搬动全局驻留点。\n· 手动选点优先于摇杆，实时通道不再压住手动点。\n· 修复摇杆范围被异步清理覆盖的问题。\n\n【验证】\n· 单元测试 205 项全部通过；签名 Release 构建通过，签名与官方 2.5.2 同一证书，可直接覆盖安装。",
-  "releaseUrl": "https://github.com/laopan2020/FakeGPS-next/releases/tag/v2.5.2-lspatch.8",
-  "downloadUrl": "https://github.com/laopan2020/FakeGPS-next/releases/download/v2.5.2-lspatch.8/FakeGPS-next-v2.5.2-lspatch.8-release.apk",
-  "downloadUrlVersioned": "https://github.com/laopan2020/FakeGPS-next/releases/download/v2.5.2-lspatch.8/FakeGPS-next-v2.5.2-lspatch.8-release.apk",
-  "sha256": "368c2556cc04cfb29e96fbf49dba2c0e62d45ae5794d6be0ded354a22e696b7d",
-  "sizeBytes": 4306256,
+  "releaseNotes": "FakeGPS-next v2.6.0-lspatch.1：同步上游 2.6.0（全新设置中心、液态玻璃「流畅 / 精细」双档、地图面板与底栏焕新），并继续保留本 Fork 的 LSPatch 免 Root 注入通道、实时坐标同步与分流优先级修复。\n\n【本次同步（上游 2.6.0）】\n· 新增「设置」首页与「外观」页：液态玻璃开关、流畅 / 精细档、跟随系统省电、强调色、自定义 HEX 与背景壁纸。\n· 「功能」页重构为当前位置卡片、启停主按钮、快捷操作与工具 / 管理入口。\n· 位置面板、路线面板、地图按钮、弹窗、路线库、巡航与轨迹页统一新风格；backdrop 图层录制与装饰缓存优化。\n\n【Fork 保留能力（LSPatch）】\n· 注入通道三选一：Provider（免 Root）/ LSPosed（需 Root）/ LSPatch（免 Root 逐应用），注入通道入口在新版设置中心内。\n· getLiveLocation 实时坐标通道排在所有 Root 通道之前，逐 tick 读取目标进程内存态，路线与摇杆在 LSPatch 下实时生效。\n· 优先级：启用分流 > 全局模拟 > 真实位置；暂停分流回退全局，「透传真实位置」是唯一排除；LSPatch 通道禁用系统 test provider。\n· 摇杆按范围维护独立位置，切换胶囊不再搬动全局驻留点；路线页同样支持「全局通用 / 分流应用」。\n\n【验证】\n· 单元测试全部通过，签名 Release 构建通过，签名与官方 2.5.2 / 2.6.0 同一证书，可直接覆盖安装。",
+  "releaseUrl": "https://github.com/{laopan2020}/FakeGPS-next/releases/tag/v2.6.0-lspatch.1",
+  "downloadUrl": "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk",
+  "downloadUrlVersioned": "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk",
+  "sha256": "",
+  "sizeBytes": 0,
   "contact": "1498740182@qq.com",
   "homepage": "https://github.com/laopan2020/FakeGPS-next",
   "upstream": "https://github.com/Elysia-SHY/FakeGPS-next",
   "mirrorUrls": [
-    "https://gh-proxy.com/https://github.com/laopan2020/FakeGPS-next/releases/download/v2.5.2-lspatch.8/FakeGPS-next-v2.5.2-lspatch.8-release.apk",
-    "https://ghproxy.net/https://github.com/laopan2020/FakeGPS-next/releases/download/v2.5.2-lspatch.8/FakeGPS-next-v2.5.2-lspatch.8-release.apk",
-    "https://gh.llkk.cc/https://github.com/laopan2020/FakeGPS-next/releases/download/v2.5.2-lspatch.8/FakeGPS-next-v2.5.2-lspatch.8-release.apk",
-    "https://github.com/laopan2020/FakeGPS-next/releases/download/v2.5.2-lspatch.8/FakeGPS-next-v2.5.2-lspatch.8-release.apk"
+    "https://gh-proxy.com/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk",
+    "https://ghproxy.net/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk",
+    "https://gh.llkk.cc/https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk",
+    "https://github.com/{laopan2020}/FakeGPS-next/releases/download/v2.6.0-lspatch.1/FakeGPS-next-v2.6.0-lspatch.1-release.apk"
   ]
 }

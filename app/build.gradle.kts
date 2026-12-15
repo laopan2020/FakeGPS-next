@@ -42,8 +42,8 @@ android {
         applicationId = "com.mockrun.app"
         minSdk = 29
         targetSdk = 34
-        versionCode = 76
-        versionName = "v2.5.2-lspatch.8"
+        versionCode = 77
+        versionName = "v2.6.0-lspatch.1"
         buildConfigField("String", "BUILD_TIME", "\"$currentBuildTime\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -151,6 +151,7 @@ dependencies {
 
     // ---- 单元测试 ----
     testImplementation(libs.junit)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.ext.junit)
     testImplementation(libs.androidx.test.core)

@@ -33,3 +33,6 @@ build/
 # Local scratch: UI overhaul patch scripts, APK signature files
 .patch/
 *.idsig
+
+# Kotlin 编译器会话标记（本地构建产物）
+.kotlin/
