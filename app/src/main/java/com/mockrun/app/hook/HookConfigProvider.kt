@@ -229,6 +229,9 @@ object HookStateBridge {
         )
     }
 
+    /** Provider 侧的新鲜度门禁只读这一个值，见 [lastGlobalPublishAt] 注释。 */
+    fun lastGlobalPublishAtForProvider(): Long = lastGlobalPublishAt
+
     fun clearScopeFeed(scope: String) {
         if (scope.isEmpty()) {
             scopeFeeds.remove("")
@@ -305,6 +308,16 @@ object HookStateBridge {
     @Volatile
     private var lastScopedPublishAt: Long = 0L
 
+    /**
+     * 全局范围最近一次真正发布坐标的时间。
+     *
+     * 不能只看 [isHookActive]：任何一条分流路线跑起来也会把它置 true，而全局通道里的坐标
+     * 还是上一次全局模拟（甚至单点）留下的 —— 没做分流、也没开全局模拟的应用会读到一条
+     * 早就过期的坐标。Provider 用它做 20s 新鲜度门禁，和 hook 侧对 timestamp 的判断同量级。
+     */
+    @Volatile
+    private var lastGlobalPublishAt: Long = 0L
+
     /** 由 [update] 记录，供 [publishScopedFeeds] 在后台线程写 Settings.Global。 */
     @Volatile
     private var appContextRef: android.content.Context? = null
@@ -378,6 +391,7 @@ object HookStateBridge {
             altitude = alt
             bearing = bear
             speed = spd
+            if (active) lastGlobalPublishAt = System.currentTimeMillis()
         }
         updateTimestamp = System.currentTimeMillis()
         updateElapsed = android.os.SystemClock.elapsedRealtime()
@@ -781,6 +795,8 @@ class HookConfigProvider : ContentProvider() {
         val feed = HookStateBridge.feedFor(scope) ?: return null
         if (scope.isEmpty()) {
             if (!HookStateBridge.isHookActive) return null
+            // 全局通道只认 20s 内真正发布过的坐标：分流路线在跑时不能把上一次全局点当成本次的。
+            if (System.currentTimeMillis() - HookStateBridge.lastGlobalPublishAtForProvider() > 20_000L) return null
         } else if (!feed.moving) {
             return null
         }
